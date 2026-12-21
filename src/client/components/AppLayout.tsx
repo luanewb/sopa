@@ -33,8 +33,8 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'Tổng quan', icon: LayoutDashboard, roles: ['admin', 'warehouse', 'cashier'] },
-  { to: '/pos', label: 'Bán hàng (POS)', icon: ShoppingCart, roles: ['admin', 'cashier'], badge: 'GĐ3' },
-  { to: '/orders', label: 'Đơn hàng', icon: ReceiptText, roles: ['admin', 'cashier'], badge: 'GĐ3' },
+  { to: '/pos', label: 'Bán hàng (POS)', icon: ShoppingCart, roles: ['admin', 'cashier'] },
+  { to: '/orders', label: 'Đơn hàng', icon: ReceiptText, roles: ['admin', 'cashier'] },
   { to: '/products', label: 'Hàng hóa', icon: Package, roles: ['admin', 'warehouse'] },
   { to: '/inventory', label: 'Kho & Lô/HSD', icon: Warehouse, roles: ['admin', 'warehouse'], badge: 'GĐ4' },
   { to: '/customers', label: 'Khách hàng', icon: Users, roles: ['admin', 'cashier'] },

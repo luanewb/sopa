@@ -1,0 +1,834 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import type {
+  Order,
+  OrderDetail,
+  OrderItem,
+  StoreSettings,
+  UserRole,
+} from '../../shared/types';
+import { compactDateKey, getVietnamDateKey, getVietnamDayRangeUtc } from '../lib/dates';
+import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
+
+const ordersRoutes = new Hono<AppEnv>();
+
+ordersRoutes.use('*', requireAuth, requireRole('admin', 'cashier'));
+
+async function generateOrderCode(db: D1Database, prefix: 'HD' | 'TH'): Promise<string> {
+  const datePart = compactDateKey();
+  const basePrefix = `${prefix}${datePart}-`;
+  const row = await db
+    .prepare(
+      `SELECT MAX(CAST(SUBSTR(order_code, LENGTH(?) + 1) AS INTEGER)) as max_num
+       FROM orders
+       WHERE order_code LIKE ?`
+    )
+    .bind(basePrefix, `${basePrefix}%`)
+    .first<{ max_num: number | null }>();
+  const next = (row?.max_num ?? 0) + 1;
+  return `${basePrefix}${String(next).padStart(4, '0')}`;
+}
+
+async function generateTxCode(db: D1Database, prefix: 'PT' | 'PC'): Promise<string> {
+  const datePart = compactDateKey();
+  const basePrefix = `${prefix}${datePart}-`;
+  const row = await db
+    .prepare(
+      `SELECT MAX(CAST(SUBSTR(tx_code, LENGTH(?) + 1) AS INTEGER)) as max_num
+       FROM cashbook_transactions
+       WHERE tx_code LIKE ?`
+    )
+    .bind(basePrefix, `${basePrefix}%`)
+    .first<{ max_num: number | null }>();
+  const next = (row?.max_num ?? 0) + 1;
+  return `${basePrefix}${String(next).padStart(4, '0')}`;
+}
+
+function sanitizeItemsForRole(items: OrderItem[], role: UserRole): OrderItem[] {
+  if (role === 'cashier') {
+    return items.map(({ cost_price: _hidden, ...rest }) => rest);
+  }
+  return items;
+}
+
+async function loadOrderDetail(
+  db: D1Database,
+  orderId: string,
+  role: UserRole
+): Promise<OrderDetail | null> {
+  const order = await db
+    .prepare(
+      `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name
+       FROM orders o
+       LEFT JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN users u ON u.id = o.user_id
+       WHERE o.id = ?`
+    )
+    .bind(orderId)
+    .first<Order>();
+
+  if (!order) return null;
+
+  const { results: items } = await db
+    .prepare(
+      `SELECT oi.*, p.name as product_name, p.sku as product_sku
+       FROM order_items oi
+       LEFT JOIN products p ON p.id = oi.product_id
+       WHERE oi.order_id = ?`
+    )
+    .bind(orderId)
+    .all<OrderItem>();
+
+  // Calculate already-returned quantities per product_id + unit_id (for sale orders)
+  const returnedQuantities: Record<string, number> = {};
+  if (order.order_type === 'sale') {
+    const { results: retRows } = await db
+      .prepare(
+        `SELECT ri.product_id, ri.unit_id, SUM(ri.quantity) as returned_qty
+         FROM order_items ri
+         INNER JOIN orders ro ON ro.id = ri.order_id
+         WHERE ro.original_order_id = ? AND ro.order_type = 'return' AND ro.status != 'cancelled'
+         GROUP BY ri.product_id, ri.unit_id`
+      )
+      .bind(orderId)
+      .all<{ product_id: string; unit_id: string | null; returned_qty: number }>();
+
+    for (const r of retRows) {
+      const key = `${r.product_id}::${r.unit_id ?? ''}`;
+      returnedQuantities[key] = Number(r.returned_qty ?? 0);
+    }
+  }
+
+  return {
+    ...order,
+    items: sanitizeItemsForRole(items, role),
+    returned_quantities: returnedQuantities,
+  };
+}
+
+const createOrderSchema = z.object({
+  customer_id: z.string().trim().optional().nullable(),
+  items: z
+    .array(
+      z.object({
+        product_id: z.string().min(1),
+        unit_id: z.string().min(1),
+        quantity: z.coerce.number().positive('Số lượng phải lớn hơn 0'),
+        unit_price: z.coerce.number().int().min(0, 'Đơn giá không hợp lệ'),
+        discount_amount: z.coerce.number().int().min(0).optional().default(0),
+      })
+    )
+    .min(1, 'Giỏ hàng đang trống'),
+  discount_amount: z.coerce.number().int().min(0).optional().default(0),
+  points_used: z.coerce.number().int().min(0).optional().default(0),
+  paid_cash: z.coerce.number().int().min(0).optional().default(0),
+  paid_transfer: z.coerce.number().int().min(0).optional().default(0),
+  paid_card: z.coerce.number().int().min(0).optional().default(0),
+  notes: z.string().trim().max(400).optional().default(''),
+});
+
+ordersRoutes.get('/', async (c) => {
+  const q = (c.req.query('q') ?? '').trim();
+  const type = (c.req.query('type') ?? 'all').trim();
+  const from = (c.req.query('from') ?? '').trim();
+  const to = (c.req.query('to') ?? '').trim();
+  const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (type === 'sale' || type === 'return') {
+    where.push('o.order_type = ?');
+    params.push(type);
+  }
+
+  if (from) {
+    where.push('o.created_at >= ?');
+    params.push(getVietnamDayRangeUtc(from).startIso);
+  }
+
+  if (to) {
+    where.push('o.created_at < ?');
+    params.push(getVietnamDayRangeUtc(to).endIso);
+  }
+
+  if (q) {
+    const like = `%${q}%`;
+    where.push('(o.order_code LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)');
+    params.push(like, like, like);
+  }
+
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name
+     FROM orders o
+     LEFT JOIN customers c ON c.id = o.customer_id
+     LEFT JOIN users u ON u.id = o.user_id
+     ${whereClause}
+     ORDER BY o.created_at DESC
+     LIMIT ?`
+  )
+    .bind(...params, limit)
+    .all<Order>();
+
+  const summary = {
+    sale_count: 0,
+    return_count: 0,
+    total_sales: 0,
+    total_returns: 0,
+  };
+  for (const o of results) {
+    if (o.status === 'cancelled') continue;
+    if (o.order_type === 'sale') {
+      summary.sale_count++;
+      summary.total_sales += o.total_amount;
+    } else {
+      summary.return_count++;
+      summary.total_returns += o.total_amount;
+    }
+  }
+
+  return c.json({ orders: results, summary });
+});
+
+ordersRoutes.get('/:id', async (c) => {
+  const user = c.get('user');
+  const detail = await loadOrderDetail(c.env.DB, c.req.param('id'), user.role);
+  if (!detail) {
+    return c.json({ error: 'Không tìm thấy đơn hàng.' }, 404);
+  }
+  return c.json({ order: detail });
+});
+
+ordersRoutes.post('/', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => null);
+  const parsed = createOrderSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues[0]?.message ?? 'Thông tin đơn hàng không hợp lệ.' },
+      400
+    );
+  }
+
+  const data = parsed.data;
+  const settings = await c.env.DB.prepare(
+    'SELECT vat_included_in_price, points_earn_rate, points_redeem_value FROM store_settings WHERE id = 1'
+  ).first<Pick<StoreSettings, 'vat_included_in_price' | 'points_earn_rate' | 'points_redeem_value'>>();
+
+  const vatIncluded = (settings?.vat_included_in_price ?? 1) === 1;
+  const pointsEarnRate = settings?.points_earn_rate ?? 10000;
+  const pointsRedeemValue = settings?.points_redeem_value ?? 1000;
+
+  // Resolve customer
+  let customer: { id: string; points: number; debt: number; total_spent: number } | null = null;
+  if (data.customer_id) {
+    customer = await c.env.DB.prepare(
+      'SELECT id, points, debt, total_spent FROM customers WHERE id = ?'
+    )
+      .bind(data.customer_id)
+      .first<{ id: string; points: number; debt: number; total_spent: number }>();
+    if (!customer) {
+      return c.json({ error: 'Không tìm thấy khách hàng đã chọn.' }, 404);
+    }
+  }
+
+  if (data.points_used > 0) {
+    if (!customer) {
+      return c.json({ error: 'Vui lòng chọn khách hàng để sử dụng điểm tích lũy.' }, 400);
+    }
+    if (data.points_used > customer.points) {
+      return c.json(
+        { error: `Khách hàng chỉ còn ${customer.points} điểm tích lũy.` },
+        400
+      );
+    }
+  }
+
+  // Lookup current open shift for this cashier (optional)
+  const openShift = await c.env.DB.prepare(
+    "SELECT id FROM shifts WHERE user_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 1"
+  )
+    .bind(user.id)
+    .first<{ id: string }>();
+
+  // Load products & units from DB
+  interface PreparedItem {
+    product_id: string;
+    unit_id: string;
+    unit_name: string;
+    conversion_rate: number;
+    quantity: number;
+    base_quantity: number;
+    unit_price: number;
+    cost_price: number;
+    discount_amount: number;
+    net_line: number;
+    vat_rate: number;
+    vat_amount: number;
+    line_total: number;
+  }
+
+  const preparedItems: PreparedItem[] = [];
+  for (const item of data.items) {
+    const row = await c.env.DB.prepare(
+      `SELECT p.id as product_id, p.cost_price, p.vat_rate,
+              pu.id as unit_id, pu.unit_name, pu.conversion_rate
+       FROM products p
+       INNER JOIN product_units pu ON pu.product_id = p.id
+       WHERE p.id = ? AND pu.id = ?`
+    )
+      .bind(item.product_id, item.unit_id)
+      .first<{
+        product_id: string;
+        cost_price: number;
+        vat_rate: number;
+        unit_id: string;
+        unit_name: string;
+        conversion_rate: number;
+      }>();
+
+    if (!row) {
+      return c.json({ error: 'Một sản phẩm hoặc đơn vị tính trong giỏ hàng không còn tồn tại.' }, 400);
+    }
+
+    const gross = Math.round(item.unit_price * item.quantity);
+    const lineDiscount = Math.min(gross, Math.round(item.discount_amount));
+    const netLine = gross - lineDiscount;
+    const baseQty = Number((item.quantity * row.conversion_rate).toFixed(4));
+
+    preparedItems.push({
+      product_id: row.product_id,
+      unit_id: row.unit_id,
+      unit_name: row.unit_name,
+      conversion_rate: row.conversion_rate,
+      quantity: item.quantity,
+      base_quantity: baseQty,
+      unit_price: item.unit_price,
+      cost_price: Math.round(row.cost_price * row.conversion_rate),
+      discount_amount: lineDiscount,
+      net_line: netLine,
+      vat_rate: row.vat_rate,
+      vat_amount: 0,
+      line_total: netLine,
+    });
+  }
+
+  const subtotal = preparedItems.reduce((sum, it) => sum + it.net_line, 0);
+  const orderDiscount = Math.min(subtotal, Math.round(data.discount_amount));
+  const pointsDiscount = customer
+    ? Math.min(subtotal - orderDiscount, data.points_used * pointsRedeemValue)
+    : 0;
+  const discountRatio =
+    subtotal > 0 ? Math.max(0, subtotal - orderDiscount - pointsDiscount) / subtotal : 1;
+
+  let totalVat = 0;
+  for (const it of preparedItems) {
+    if (it.vat_rate <= 0) {
+      it.vat_amount = 0;
+      it.line_total = it.net_line;
+    } else if (vatIncluded) {
+      const taxable = it.net_line * discountRatio;
+      it.vat_amount = Math.round(taxable - taxable / (1 + it.vat_rate / 100));
+      it.line_total = it.net_line;
+    } else {
+      const taxable = it.net_line * discountRatio;
+      it.vat_amount = Math.round((taxable * it.vat_rate) / 100);
+      it.line_total = it.net_line + Math.round((it.net_line * it.vat_rate) / 100);
+    }
+    totalVat += it.vat_amount;
+  }
+
+  const totalAmount = vatIncluded
+    ? Math.max(0, subtotal - orderDiscount - pointsDiscount)
+    : Math.max(0, subtotal - orderDiscount - pointsDiscount + totalVat);
+
+  const nonCash = data.paid_transfer + data.paid_card;
+  if (nonCash > totalAmount) {
+    return c.json(
+      { error: 'Tiền chuyển khoản và thẻ không được vượt quá tổng tiền hóa đơn.' },
+      400
+    );
+  }
+
+  const totalPaid = data.paid_cash + nonCash;
+  let changeAmount = 0;
+  let debtAmount = 0;
+  if (totalPaid >= totalAmount) {
+    changeAmount = totalPaid - totalAmount;
+  } else {
+    debtAmount = totalAmount - totalPaid;
+    if (!customer) {
+      return c.json(
+        { error: 'Vui lòng chọn khách hàng khi thanh toán thiếu (ghi công nợ).' },
+        400
+      );
+    }
+  }
+
+  const pointsEarned =
+    customer && pointsEarnRate > 0 ? Math.floor(totalAmount / pointsEarnRate) : 0;
+
+  const orderId = crypto.randomUUID();
+  const orderCode = await generateOrderCode(c.env.DB, 'HD');
+  const now = new Date().toISOString();
+  const todayVn = getVietnamDateKey();
+
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `INSERT INTO orders (
+        id, order_code, order_type, original_order_id, customer_id, user_id, shift_id,
+        subtotal, discount_amount, points_used, points_discount, vat_amount, total_amount,
+        paid_cash, paid_transfer, paid_card, change_amount, debt_amount, points_earned,
+        status, notes, created_at
+      ) VALUES (?, ?, 'sale', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`
+    ).bind(
+      orderId,
+      orderCode,
+      customer?.id ?? null,
+      user.id,
+      openShift?.id ?? null,
+      subtotal,
+      orderDiscount,
+      customer ? data.points_used : 0,
+      pointsDiscount,
+      totalVat,
+      totalAmount,
+      data.paid_cash,
+      data.paid_transfer,
+      data.paid_card,
+      changeAmount,
+      debtAmount,
+      pointsEarned,
+      data.notes,
+      now
+    ),
+  ];
+
+  // Deduct inventory batches via FEFO
+  for (const it of preparedItems) {
+    const { results: batches } = await c.env.DB.prepare(
+      `SELECT id, quantity, cost_price
+       FROM inventory_batches
+       WHERE product_id = ? AND quantity > 0
+       ORDER BY CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END, expiry_date ASC, received_at ASC`
+    )
+      .bind(it.product_id)
+      .all<{ id: string; quantity: number; cost_price: number }>();
+
+    let remaining = it.base_quantity;
+    let primaryBatchId: string | null = null;
+    const perUnitCost = Math.round(it.cost_price / it.conversion_rate);
+
+    for (const b of batches) {
+      if (remaining <= 0) break;
+      const take = Math.min(b.quantity, remaining);
+      if (!primaryBatchId) primaryBatchId = b.id;
+      stmts.push(
+        c.env.DB.prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?').bind(
+          take,
+          b.id
+        ),
+        c.env.DB.prepare(
+          `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+           VALUES (?, ?, ?, 'sale', ?, ?, ?, 'Xuất bán POS', ?, ?)`
+        ).bind(crypto.randomUUID(), it.product_id, b.id, -take, perUnitCost, orderCode, user.id, now)
+      );
+      remaining = Number((remaining - take).toFixed(4));
+    }
+
+    // Allow negative stock gracefully so checkout is never blocked
+    if (remaining > 0) {
+      const negBatchCode = `NEG-${compactDateKey(todayVn)}`;
+      const negBatch = await c.env.DB.prepare(
+        'SELECT id FROM inventory_batches WHERE product_id = ? AND batch_code = ? LIMIT 1'
+      )
+        .bind(it.product_id, negBatchCode)
+        .first<{ id: string }>();
+
+      const negBatchId = negBatch?.id ?? crypto.randomUUID();
+      if (!primaryBatchId) primaryBatchId = negBatchId;
+
+      if (negBatch) {
+        stmts.push(
+          c.env.DB.prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?').bind(
+            remaining,
+            negBatchId
+          )
+        );
+      } else {
+        stmts.push(
+          c.env.DB.prepare(
+            `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+          ).bind(negBatchId, it.product_id, negBatchCode, -remaining, perUnitCost, now, now)
+        );
+      }
+
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+           VALUES (?, ?, ?, 'sale', ?, ?, ?, 'Xuất bán POS (âm kho)', ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          it.product_id,
+          negBatchId,
+          -remaining,
+          perUnitCost,
+          orderCode,
+          user.id,
+          now
+        )
+      );
+    }
+
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO order_items (
+          id, order_id, product_id, unit_id, unit_name, conversion_rate,
+          quantity, base_quantity, unit_price, cost_price, discount_amount,
+          vat_rate, vat_amount, line_total, batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        orderId,
+        it.product_id,
+        it.unit_id,
+        it.unit_name,
+        it.conversion_rate,
+        it.quantity,
+        it.base_quantity,
+        it.unit_price,
+        it.cost_price,
+        it.discount_amount,
+        it.vat_rate,
+        it.vat_amount,
+        it.line_total,
+        primaryBatchId
+      )
+    );
+  }
+
+  // Update customer points, debt & total spent
+  if (customer) {
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE customers
+         SET points = MAX(0, points - ? + ?),
+             debt = debt + ?,
+             total_spent = total_spent + ?,
+             updated_at = ?
+         WHERE id = ?`
+      ).bind(data.points_used, pointsEarned, debtAmount, totalAmount, now, customer.id)
+    );
+  }
+
+  // Cashbook income records
+  const netCash = Math.max(0, data.paid_cash - changeAmount);
+  const paymentEntries: { method: 'cash' | 'transfer' | 'card'; amount: number; label: string }[] = [
+    { method: 'cash', amount: netCash, label: 'Thu tiền mặt bán hàng' },
+    { method: 'transfer', amount: data.paid_transfer, label: 'Thu chuyển khoản bán hàng' },
+    { method: 'card', amount: data.paid_card, label: 'Thu thẻ bán hàng' },
+  ];
+
+  const baseTxCode = await generateTxCode(c.env.DB, 'PT');
+  let txSeq = Number(baseTxCode.slice(-4));
+  const txPrefix = baseTxCode.slice(0, -4);
+
+  for (const pe of paymentEntries) {
+    if (pe.amount > 0) {
+      const txCode = `${txPrefix}${String(txSeq++).padStart(4, '0')}`;
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO cashbook_transactions (id, tx_code, tx_type, category, amount, payment_method, reference_id, description, user_id, tx_date, created_at)
+           VALUES (?, ?, 'income', 'ban_hang', ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          txCode,
+          pe.amount,
+          pe.method,
+          orderCode,
+          `${pe.label} ${orderCode}`,
+          user.id,
+          todayVn,
+          now
+        )
+      );
+    }
+  }
+
+  await c.env.DB.batch(stmts);
+
+  const detail = await loadOrderDetail(c.env.DB, orderId, user.role);
+  return c.json({ order: detail, message: `Đã tạo hóa đơn ${orderCode}.` }, 201);
+});
+
+const returnOrderSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        order_item_id: z.string().min(1),
+        quantity: z.coerce.number().positive('Số lượng trả phải lớn hơn 0'),
+      })
+    )
+    .min(1, 'Vui lòng chọn ít nhất 1 sản phẩm để trả'),
+  refund_method: z.enum(['cash', 'transfer']).default('cash'),
+  notes: z.string().trim().max(400).optional().default(''),
+});
+
+ordersRoutes.post('/:id/return', async (c) => {
+  const user = c.get('user');
+  const origId = c.req.param('id');
+  const body = await c.req.json().catch(() => null);
+  const parsed = returnOrderSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues[0]?.message ?? 'Dữ liệu trả hàng không hợp lệ.' },
+      400
+    );
+  }
+
+  const orig = await c.env.DB.prepare('SELECT * FROM orders WHERE id = ?')
+    .bind(origId)
+    .first<Order>();
+  if (!orig || orig.order_type !== 'sale' || orig.status === 'cancelled') {
+    return c.json({ error: 'Không tìm thấy hóa đơn bán hàng hợp lệ để trả.' }, 404);
+  }
+
+  const { results: origItems } = await c.env.DB.prepare(
+    'SELECT * FROM order_items WHERE order_id = ?'
+  )
+    .bind(origId)
+    .all<OrderItem>();
+  const origMap = new Map(origItems.map((it) => [it.id, it]));
+
+  // Already returned per product+unit
+  const { results: retRows } = await c.env.DB.prepare(
+    `SELECT ri.product_id, ri.unit_id, SUM(ri.quantity) as returned_qty
+     FROM order_items ri
+     INNER JOIN orders ro ON ro.id = ri.order_id
+     WHERE ro.original_order_id = ? AND ro.order_type = 'return' AND ro.status != 'cancelled'
+     GROUP BY ri.product_id, ri.unit_id`
+  )
+    .bind(origId)
+    .all<{ product_id: string; unit_id: string | null; returned_qty: number }>();
+
+  const returnedByKey = new Map<string, number>();
+  for (const r of retRows) {
+    returnedByKey.set(`${r.product_id}::${r.unit_id ?? ''}`, Number(r.returned_qty ?? 0));
+  }
+
+  // Ratio of actual paid total vs sum of line_total (to handle order-level discount/points fairly)
+  const sumLineTotals = origItems.reduce((s, it) => s + it.line_total, 0);
+  const effectiveRatio = sumLineTotals > 0 ? orig.total_amount / sumLineTotals : 1;
+
+  let refundSubtotal = 0;
+  let refundVat = 0;
+  let refundTotal = 0;
+
+  const returnItems: {
+    orig: OrderItem;
+    qty: number;
+    baseQty: number;
+    lineTotal: number;
+    lineVat: number;
+  }[] = [];
+
+  for (const reqItem of parsed.data.items) {
+    const origIt = origMap.get(reqItem.order_item_id);
+    if (!origIt) {
+      return c.json({ error: 'Sản phẩm trả không thuộc hóa đơn gốc.' }, 400);
+    }
+    const key = `${origIt.product_id}::${origIt.unit_id ?? ''}`;
+    const alreadyReturned = returnedByKey.get(key) ?? 0;
+    const remaining = Number((origIt.quantity - alreadyReturned).toFixed(4));
+    if (reqItem.quantity > remaining) {
+      return c.json(
+        {
+          error: `Số lượng trả (${reqItem.quantity}) vượt quá số lượng còn có thể trả (${remaining}).`,
+        },
+        400
+      );
+    }
+    returnedByKey.set(key, alreadyReturned + reqItem.quantity);
+
+    const proportion = origIt.quantity > 0 ? reqItem.quantity / origIt.quantity : 0;
+    const lineSub = Math.round(origIt.line_total * proportion);
+    const lineVat = Math.round(origIt.vat_amount * proportion);
+    const lineRefund = Math.round(lineSub * effectiveRatio);
+    const baseQty = Number((reqItem.quantity * origIt.conversion_rate).toFixed(4));
+
+    refundSubtotal += lineSub;
+    refundVat += lineVat;
+    refundTotal += lineRefund;
+    returnItems.push({
+      orig: origIt,
+      qty: reqItem.quantity,
+      baseQty,
+      lineTotal: lineRefund,
+      lineVat,
+    });
+  }
+
+  const openShift = await c.env.DB.prepare(
+    "SELECT id FROM shifts WHERE user_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 1"
+  )
+    .bind(user.id)
+    .first<{ id: string }>();
+
+  const retOrderId = crypto.randomUUID();
+  const retOrderCode = await generateOrderCode(c.env.DB, 'TH');
+  const now = new Date().toISOString();
+  const todayVn = getVietnamDateKey();
+
+  const paidCash = parsed.data.refund_method === 'cash' ? refundTotal : 0;
+  const paidTransfer = parsed.data.refund_method === 'transfer' ? refundTotal : 0;
+
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `INSERT INTO orders (
+        id, order_code, order_type, original_order_id, customer_id, user_id, shift_id,
+        subtotal, discount_amount, points_used, points_discount, vat_amount, total_amount,
+        paid_cash, paid_transfer, paid_card, change_amount, debt_amount, points_earned,
+        status, notes, created_at
+      ) VALUES (?, ?, 'return', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, 0, 0, 0, 'completed', ?, ?)`
+    ).bind(
+      retOrderId,
+      retOrderCode,
+      orig.id,
+      orig.customer_id,
+      user.id,
+      openShift?.id ?? null,
+      refundSubtotal,
+      refundVat,
+      refundTotal,
+      paidCash,
+      paidTransfer,
+      parsed.data.notes || `Trả hàng từ đơn ${orig.order_code}`,
+      now
+    ),
+  ];
+
+  for (const ri of returnItems) {
+    const perUnitCost = Math.round((ri.orig.cost_price ?? 0) / ri.orig.conversion_rate);
+    let targetBatchId = ri.orig.batch_id;
+
+    if (targetBatchId) {
+      stmts.push(
+        c.env.DB.prepare('UPDATE inventory_batches SET quantity = quantity + ? WHERE id = ?').bind(
+          ri.baseQty,
+          targetBatchId
+        )
+      );
+    } else {
+      targetBatchId = crypto.randomUUID();
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+        ).bind(
+          targetBatchId,
+          ri.orig.product_id,
+          `RET-${compactDateKey(todayVn)}`,
+          ri.baseQty,
+          perUnitCost,
+          now,
+          now
+        )
+      );
+    }
+
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO order_items (
+          id, order_id, product_id, unit_id, unit_name, conversion_rate,
+          quantity, base_quantity, unit_price, cost_price, discount_amount,
+          vat_rate, vat_amount, line_total, batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        retOrderId,
+        ri.orig.product_id,
+        ri.orig.unit_id,
+        ri.orig.unit_name,
+        ri.orig.conversion_rate,
+        ri.qty,
+        ri.baseQty,
+        ri.orig.unit_price,
+        ri.orig.cost_price ?? 0,
+        ri.orig.vat_rate,
+        ri.lineVat,
+        ri.lineTotal,
+        targetBatchId
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+         VALUES (?, ?, ?, 'return', ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        ri.orig.product_id,
+        targetBatchId,
+        ri.baseQty,
+        perUnitCost,
+        retOrderCode,
+        `Hoàn kho từ đơn ${orig.order_code}`,
+        user.id,
+        now
+      )
+    );
+  }
+
+  // Update original order status if all items returned
+  const allReturned = origItems.every((it) => {
+    const key = `${it.product_id}::${it.unit_id ?? ''}`;
+    return (returnedByKey.get(key) ?? 0) >= it.quantity;
+  });
+  if (allReturned) {
+    stmts.push(
+      c.env.DB.prepare("UPDATE orders SET status = 'refunded' WHERE id = ?").bind(orig.id)
+    );
+  }
+
+  // Adjust customer total_spent & earned points proportionally
+  if (orig.customer_id) {
+    const pointsToDeduct =
+      orig.total_amount > 0
+        ? Math.round((orig.points_earned * refundTotal) / orig.total_amount)
+        : 0;
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE customers
+         SET total_spent = MAX(0, total_spent - ?),
+             points = MAX(0, points - ?),
+             updated_at = ?
+         WHERE id = ?`
+      ).bind(refundTotal, pointsToDeduct, now, orig.customer_id)
+    );
+  }
+
+  // Cashbook refund expense
+  const txCode = await generateTxCode(c.env.DB, 'PC');
+  stmts.push(
+    c.env.DB.prepare(
+      `INSERT INTO cashbook_transactions (id, tx_code, tx_type, category, amount, payment_method, reference_id, description, user_id, tx_date, created_at)
+       VALUES (?, ?, 'expense', 'tra_hang', ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      crypto.randomUUID(),
+      txCode,
+      refundTotal,
+      parsed.data.refund_method,
+      retOrderCode,
+      `Hoàn tiền trả hàng ${retOrderCode} (đơn ${orig.order_code})`,
+      user.id,
+      todayVn,
+      now
+    )
+  );
+
+  await c.env.DB.batch(stmts);
+  const detail = await loadOrderDetail(c.env.DB, retOrderId, user.role);
+  return c.json({ order: detail, message: `Đã lập phiếu trả hàng ${retOrderCode}.` }, 201);
+});
+
+export default ordersRoutes;

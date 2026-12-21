@@ -37,7 +37,7 @@ const ROADMAP = [
     version: 'v0.3.0',
     title: 'Bán hàng POS, In K80/K58, Tích điểm & Kết ca',
     desc: 'Quét mã vạch tốc độ cao, nhiều tab hóa đơn, phím tắt F2–F9, FEFO, đổi trả & quản lý ca.',
-    done: false,
+    done: true,
   },
   {
     phase: 'Giai đoạn 4',
@@ -77,7 +77,7 @@ export default function DashboardPage() {
     {
       label: 'Doanh thu hôm nay',
       value: formatVnd(summary?.today_sales ?? 0),
-      hint: 'Kết nối tự động ở Giai đoạn 3',
+      hint: `${summary?.today_orders ?? 0} hóa đơn bán hôm nay`,
       icon: TrendingUp,
       color: 'bg-blue-50 text-[#0088ff]',
     },
@@ -122,24 +122,35 @@ export default function DashboardPage() {
               SOPA POS v{APP_VERSION} đã sẵn sàng trên Cloudflare Workers + D1 SQLite
             </p>
           </div>
-          {user?.role === 'admin' && (
-            <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2">
+            {(user?.role === 'admin' || user?.role === 'cashier') && (
               <Link
-                to="/settings"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-[#0070d6] font-semibold text-sm hover:bg-blue-50 transition"
+                to="/pos"
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-semibold text-sm transition shadow-sm"
               >
-                <Settings className="w-4 h-4" />
-                Cài đặt cửa hàng
+                Mở quầy POS
+                <ArrowRight className="w-4 h-4" />
               </Link>
-              <Link
-                to="/users"
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-semibold text-sm transition"
-              >
-                <UserCog className="w-4 h-4" />
-                Nhân viên
-              </Link>
-            </div>
-          )}
+            )}
+            {user?.role === 'admin' && (
+              <>
+                <Link
+                  to="/settings"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white text-[#0070d6] font-semibold text-sm hover:bg-blue-50 transition"
+                >
+                  <Settings className="w-4 h-4" />
+                  Cài đặt cửa hàng
+                </Link>
+                <Link
+                  to="/users"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-semibold text-sm transition"
+                >
+                  <UserCog className="w-4 h-4" />
+                  Nhân viên
+                </Link>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

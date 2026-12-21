@@ -175,3 +175,86 @@ export interface DashboardSummary {
   today_sales: number;
   today_orders: number;
 }
+
+export interface Shift {
+  id: string;
+  user_id: string;
+  user_name?: string;
+  opened_at: string;
+  closed_at: string | null;
+  opening_cash: number;
+  expected_cash: number;
+  actual_cash: number | null;
+  cash_diff: number | null;
+  total_sales: number;
+  total_cash_sales: number;
+  total_transfer_sales: number;
+  total_card_sales: number;
+  status: 'open' | 'closed';
+  notes: string;
+}
+
+export interface ShiftLiveSummary extends Shift {
+  sale_count: number;
+  return_count: number;
+  total_returns: number;
+  total_cash_returns: number;
+  total_transfer_returns: number;
+}
+
+export interface Order {
+  id: string;
+  order_code: string;
+  order_type: 'sale' | 'return';
+  original_order_id: string | null;
+  customer_id: string | null;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  user_id: string;
+  cashier_name?: string | null;
+  shift_id: string | null;
+  subtotal: number;
+  discount_amount: number;
+  points_used: number;
+  points_discount: number;
+  vat_amount: number;
+  total_amount: number;
+  paid_cash: number;
+  paid_transfer: number;
+  paid_card: number;
+  change_amount: number;
+  debt_amount: number;
+  points_earned: number;
+  status: 'completed' | 'cancelled' | 'refunded';
+  einvoice_status: string;
+  einvoice_number: string;
+  einvoice_cqt_code: string;
+  einvoice_lookup_url: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface OrderItem {
+  id: string;
+  order_id: string;
+  product_id: string;
+  product_name?: string;
+  product_sku?: string;
+  unit_id: string | null;
+  unit_name: string;
+  conversion_rate: number;
+  quantity: number;
+  base_quantity: number;
+  unit_price: number;
+  cost_price?: number;
+  discount_amount: number;
+  vat_rate: number;
+  vat_amount: number;
+  line_total: number;
+  batch_id: string | null;
+}
+
+export interface OrderDetail extends Order {
+  items: OrderItem[];
+  returned_quantities: Record<string, number>;
+}

@@ -10,6 +10,8 @@ import UsersPage from './pages/UsersPage';
 import SettingsPage from './pages/SettingsPage';
 import ProductsPage from './pages/ProductsPage';
 import CustomersPage from './pages/CustomersPage';
+import PosPage from './pages/PosPage';
+import OrdersPage from './pages/OrdersPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 function LoadingScreen() {
@@ -85,17 +87,7 @@ function AppRoutes() {
         path="/pos"
         element={
           <ProtectedRoute roles={['admin', 'cashier']}>
-            <ComingSoonPage
-              title="Màn hình Bán hàng POS"
-              phase="Giai đoạn 3"
-              version="v0.3.0"
-              features={[
-                'Quét mã vạch cộng dồn số lượng siêu nhanh, giữ nhiều tab hóa đơn cùng lúc',
-                'Phím tắt F2 tìm hàng, F4 chọn khách, F8 chiết khấu, F9 thanh toán & in',
-                'Chọn nhanh đơn vị tính (Lon / Lốc / Thùng), tự trừ kho theo lô sắp hết hạn (FEFO)',
-                'Thanh toán tiền mặt / chuyển khoản / thẻ / kết hợp, in nhiệt K80 / K58 & quản lý ca',
-              ]}
-            />
+            <PosPage />
           </ProtectedRoute>
         }
       />
@@ -103,16 +95,7 @@ function AppRoutes() {
         path="/orders"
         element={
           <ProtectedRoute roles={['admin', 'cashier']}>
-            <ComingSoonPage
-              title="Đơn hàng & Đổi trả"
-              phase="Giai đoạn 3"
-              version="v0.3.0"
-              features={[
-                'Tra cứu lịch sử hóa đơn bán hàng theo ngày, thu ngân, khách hàng',
-                'In lại hóa đơn nhiệt K80 / K58',
-                'Xử lý trả hàng / hoàn tiền & tự động hoàn tồn kho',
-              ]}
-            />
+            <OrdersPage />
           </ProtectedRoute>
         }
       />
