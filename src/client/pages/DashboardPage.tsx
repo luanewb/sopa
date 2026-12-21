@@ -44,7 +44,7 @@ const ROADMAP = [
     version: 'v0.4.0',
     title: 'Xuất – Nhập – Kiểm kho, Lô/HSD & Khuyến mãi',
     desc: 'Nhập hàng NCC, giá vốn bình quân, cảnh báo cận date, kiểm kho cân bằng, chương trình giảm giá.',
-    done: false,
+    done: true,
   },
   {
     phase: 'Giai đoạn 5',
@@ -89,9 +89,9 @@ export default function DashboardPage() {
       color: 'bg-emerald-50 text-emerald-600',
     },
     {
-      label: 'Sản phẩm sắp hết tồn',
-      value: String(summary?.low_stock_products ?? 0),
-      hint: 'Dưới hoặc bằng định mức tối thiểu',
+      label: 'Cảnh báo kho & cận date',
+      value: String((summary?.low_stock_products ?? 0) + (summary?.expiring_batches_count ?? 0)),
+      hint: `${summary?.low_stock_products ?? 0} sắp hết • ${summary?.expiring_batches_count ?? 0} lô cận date`,
       icon: AlertTriangle,
       color: 'bg-amber-50 text-amber-600',
     },

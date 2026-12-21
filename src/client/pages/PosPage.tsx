@@ -13,12 +13,14 @@ import {
   Minus,
   ShoppingCart,
   Award,
+  Tag,
 } from 'lucide-react';
 import type {
   Customer,
   OrderDetail,
   ProductUnit,
   ProductWithUnits,
+  Promotion,
   ShiftLiveSummary,
 } from '../../shared/types';
 import { useAuth } from '../context/AuthContext';
@@ -102,6 +104,7 @@ export default function PosPage() {
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0]?.id ?? '');
 
   const [catalog, setCatalog] = useState<ProductWithUnits[]>([]);
+  const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [showDropdown, setShowDropdown] = useState(false);
 
@@ -155,6 +158,9 @@ export default function PosPage() {
   useEffect(() => {
     void loadCatalog();
     void loadShift();
+    apiFetch<{ promotions: Promotion[] }>('/api/promotions?active_only=1')
+      .then((res) => setPromotions(res.promotions))
+      .catch(() => {});
     searchInputRef.current?.focus();
   }, [loadCatalog, loadShift]);
 
@@ -937,6 +943,50 @@ export default function PosPage() {
               <span className="text-slate-600">Tạm tính ({activeTab.items.length} món)</span>
               <span className="font-semibold">{formatVnd(totals.subtotal)}</span>
             </div>
+
+            {promotions.length > 0 && activeTab.items.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 py-1">
+                {promotions.map((pr) => {
+                  const eligibleSubtotal = pr.category_id
+                    ? activeTab.items
+                        .filter((it) => it.product.category_id === pr.category_id)
+                        .reduce(
+                          (s, it) =>
+                            s + Math.max(0, Math.round(it.unit_price * it.quantity) - it.discount_amount),
+                          0
+                        )
+                    : totals.subtotal;
+                  const meetsMin = eligibleSubtotal > 0 && totals.subtotal >= pr.min_order_amount;
+                  const calcDiscount =
+                    pr.promo_type === 'percent'
+                      ? Math.round((eligibleSubtotal * pr.value) / 100)
+                      : Math.min(eligibleSubtotal, pr.value);
+                  return (
+                    <button
+                      key={pr.id}
+                      type="button"
+                      disabled={!meetsMin}
+                      onClick={() =>
+                        patchActiveTab((tab) => ({ ...tab, orderDiscount: calcDiscount }))
+                      }
+                      title={
+                        meetsMin
+                          ? `Áp dụng giảm ${formatVnd(calcDiscount)}`
+                          : `Chưa đủ điều kiện (tối thiểu ${formatVnd(pr.min_order_amount)})`
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition ${
+                        meetsMin
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <Tag className="w-3 h-3" />
+                      {pr.name} ({pr.promo_type === 'percent' ? `-${pr.value}%` : `-${formatVnd(pr.value)}`})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-600">Chiết khấu đơn (F8)</span>

@@ -11,6 +11,8 @@ import suppliersRoutes from './routes/suppliers';
 import dashboardRoutes from './routes/dashboard';
 import shiftsRoutes from './routes/shifts';
 import ordersRoutes from './routes/orders';
+import inventoryRoutes from './routes/inventory';
+import promotionsRoutes from './routes/promotions';
 
 const app = new Hono<AppEnv>();
 
@@ -58,6 +60,8 @@ app.route('/api/suppliers', suppliersRoutes);
 app.route('/api/dashboard', dashboardRoutes);
 app.route('/api/shifts', shiftsRoutes);
 app.route('/api/orders', ordersRoutes);
+app.route('/api/inventory', inventoryRoutes);
+app.route('/api/promotions', promotionsRoutes);
 
 app.all('/api/*', (c) => {
   return c.json({ error: 'API không tồn tại.' }, 404);

@@ -17,6 +17,7 @@ import {
   X,
   KeyRound,
   Store,
+  Tag,
 } from 'lucide-react';
 import { ROLE_LABELS, type UserRole } from '../../shared/types';
 import { APP_NAME, APP_VERSION } from '../../shared/version';
@@ -36,9 +37,10 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/pos', label: 'Bán hàng (POS)', icon: ShoppingCart, roles: ['admin', 'cashier'] },
   { to: '/orders', label: 'Đơn hàng', icon: ReceiptText, roles: ['admin', 'cashier'] },
   { to: '/products', label: 'Hàng hóa', icon: Package, roles: ['admin', 'warehouse'] },
-  { to: '/inventory', label: 'Kho & Lô/HSD', icon: Warehouse, roles: ['admin', 'warehouse'], badge: 'GĐ4' },
+  { to: '/inventory', label: 'Kho & Lô/HSD', icon: Warehouse, roles: ['admin', 'warehouse'] },
   { to: '/customers', label: 'Khách hàng', icon: Users, roles: ['admin', 'cashier'] },
-  { to: '/suppliers', label: 'Nhà cung cấp', icon: Truck, roles: ['admin', 'warehouse'], badge: 'GĐ4' },
+  { to: '/suppliers', label: 'Nhà cung cấp', icon: Truck, roles: ['admin', 'warehouse'] },
+  { to: '/promotions', label: 'Khuyến mãi', icon: Tag, roles: ['admin'] },
   { to: '/cashbook', label: 'Sổ quỹ & Phí', icon: Wallet, roles: ['admin'], badge: 'GĐ5' },
   { to: '/reports', label: 'Báo cáo & Thuế', icon: BarChart3, roles: ['admin'], badge: 'GĐ5' },
   { to: '/users', label: 'Nhân viên', icon: UserCog, roles: ['admin'] },

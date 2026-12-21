@@ -12,6 +12,9 @@ import ProductsPage from './pages/ProductsPage';
 import CustomersPage from './pages/CustomersPage';
 import PosPage from './pages/PosPage';
 import OrdersPage from './pages/OrdersPage';
+import InventoryPage from './pages/InventoryPage';
+import SuppliersPage from './pages/SuppliersPage';
+import PromotionsPage from './pages/PromotionsPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 function LoadingScreen() {
@@ -111,17 +114,7 @@ function AppRoutes() {
         path="/inventory"
         element={
           <ProtectedRoute roles={['admin', 'warehouse']}>
-            <ComingSoonPage
-              title="Kho hàng, Lô & Hạn sử dụng"
-              phase="Giai đoạn 4"
-              version="v0.4.0"
-              features={[
-                'Nhập hàng từ nhà cung cấp kèm số lô, HSD, VAT đầu vào & giá vốn bình quân',
-                'Quét mã vạch kiểm kho thực tế và tự động cân bằng tồn kho',
-                'Phiếu xuất hủy hàng hỏng / hết hạn sử dụng',
-                'Cảnh báo hàng cận date (30 / 15 ngày / đã hết hạn) & hàng sắp hết tồn',
-              ]}
-            />
+            <InventoryPage />
           </ProtectedRoute>
         }
       />
@@ -137,15 +130,15 @@ function AppRoutes() {
         path="/suppliers"
         element={
           <ProtectedRoute roles={['admin', 'warehouse']}>
-            <ComingSoonPage
-              title="Nhà cung cấp & Công nợ"
-              phase="Giai đoạn 4"
-              version="v0.4.0"
-              features={[
-                'Quản lý thông tin nhà cung cấp, import Excel từ Sapo',
-                'Theo dõi lịch sử nhập hàng, công nợ phải trả & thanh toán NCC',
-              ]}
-            />
+            <SuppliersPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/promotions"
+        element={
+          <ProtectedRoute roles={['admin']}>
+            <PromotionsPage />
           </ProtectedRoute>
         }
       />

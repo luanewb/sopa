@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { formatVatLabel, type Customer, type ProductWithUnits } from '../../shared/types';
+import { formatVatLabel, type Customer, type ProductWithUnits, type Supplier } from '../../shared/types';
 
 export type ImportEntityType = 'products' | 'customers' | 'suppliers';
 
@@ -413,4 +413,22 @@ export function exportCustomersToExcel(customers: Customer[]) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'KhachHang');
   XLSX.writeFile(wb, `danh-sach-khach-hang-sopa-${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+export function exportSuppliersToExcel(suppliers: Supplier[]) {
+  const rows = suppliers.map((s) => ({
+    'Mã nhà cung cấp': s.code,
+    'Tên nhà cung cấp': s.name,
+    'Số điện thoại': s.phone,
+    Email: s.email,
+    'Địa chỉ': s.address,
+    'Mã số thuế': s.tax_code,
+    'Công nợ phải trả': s.debt,
+    'Ghi chú': s.notes,
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'NhaCungCap');
+  XLSX.writeFile(wb, `danh-sach-ncc-sopa-${new Date().toISOString().slice(0, 10)}.xlsx`);
 }

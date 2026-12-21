@@ -169,6 +169,7 @@ export interface ImportResult {
 export interface DashboardSummary {
   total_products: number;
   low_stock_products: number;
+  expiring_batches_count: number;
   total_categories: number;
   total_customers: number;
   total_suppliers: number;
@@ -257,4 +258,93 @@ export interface OrderItem {
 export interface OrderDetail extends Order {
   items: OrderItem[];
   returned_quantities: Record<string, number>;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  po_code: string;
+  supplier_id: string | null;
+  supplier_name?: string | null;
+  user_id: string;
+  user_name?: string | null;
+  subtotal: number;
+  discount_amount: number;
+  vat_amount: number;
+  total_amount: number;
+  paid_amount: number;
+  debt_amount: number;
+  status: 'draft' | 'completed' | 'cancelled';
+  notes: string;
+  received_at: string;
+  created_at: string;
+  item_count?: number;
+}
+
+export interface PurchaseOrderItem {
+  id: string;
+  purchase_order_id: string;
+  product_id: string;
+  product_name?: string;
+  product_sku?: string;
+  unit_id: string | null;
+  unit_name: string;
+  conversion_rate: number;
+  quantity: number;
+  base_quantity: number;
+  unit_cost: number;
+  vat_rate: number;
+  vat_amount: number;
+  line_total: number;
+  batch_code: string;
+  expiry_date: string | null;
+  batch_id: string | null;
+}
+
+export interface PurchaseOrderDetail extends PurchaseOrder {
+  items: PurchaseOrderItem[];
+}
+
+export interface BatchAlertItem extends InventoryBatch {
+  product_name: string;
+  product_sku: string;
+  base_unit: string;
+  days_until_expiry: number | null;
+}
+
+export interface BatchAlertSummary {
+  expired_count: number;
+  expiring_15_count: number;
+  expiring_30_count: number;
+}
+
+export interface StockMovement {
+  id: string;
+  product_id: string;
+  product_name?: string;
+  product_sku?: string;
+  base_unit?: string;
+  batch_id: string | null;
+  batch_code?: string | null;
+  movement_type: 'purchase' | 'sale' | 'return' | 'adjust' | 'disposal';
+  quantity_change: number;
+  unit_cost: number;
+  reference_id: string;
+  notes: string;
+  user_id: string | null;
+  user_name?: string | null;
+  created_at: string;
+}
+
+export interface Promotion {
+  id: string;
+  name: string;
+  promo_type: 'percent' | 'fixed';
+  value: number;
+  min_order_amount: number;
+  category_id: string | null;
+  category_name?: string | null;
+  start_date: string;
+  end_date: string;
+  is_active: number;
+  created_at: string;
 }
