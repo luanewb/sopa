@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand-50: #eff8ff;
+  --color-brand-100: #dbeffe;
+  --color-brand-500: #0088ff;
+  --color-brand-600: #0070d6;
+  --color-brand-700: #0058a8;
+  --color-sidebar: #141c2b;
+  --color-sidebar-hover: #1f2a3f;
+  --color-sidebar-active: #0088ff;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Receipt preview thermal paper style */
+.receipt-paper {
+  font-family: 'Courier New', Courier, monospace;
+  background: #fffdf7;
+  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.1);
+}
