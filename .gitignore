@@ -6,6 +6,7 @@ dist/
 .env.*
 !.env.example
 *.local
+*.tsbuildinfo
 *.zip
 *.log
 .DS_Store

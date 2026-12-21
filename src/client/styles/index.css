@@ -40,3 +40,73 @@ body,
   background: #fffdf7;
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.1);
 }
+
+/* Barcode label printing rules */
+#barcode-print-root {
+  display: none;
+}
+
+@media print {
+  body.printing-labels > *:not(#barcode-print-root) {
+    display: none !important;
+  }
+
+  body.printing-labels {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body.printing-labels #barcode-print-root {
+    display: block !important;
+  }
+
+  .label-row-thermal {
+    display: flex;
+    width: 72mm;
+    height: 22mm;
+    gap: 2mm;
+    page-break-after: always;
+    break-after: page;
+    align-items: center;
+    justify-content: flex-start;
+    overflow: hidden;
+  }
+
+  .label-item-thermal {
+    width: 35mm;
+    height: 22mm;
+    padding: 1mm 1.2mm;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    text-align: center;
+    overflow: hidden;
+  }
+
+  .label-grid-a4 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3mm;
+    padding: 6mm;
+    width: 210mm;
+    box-sizing: border-box;
+  }
+
+  .label-item-a4 {
+    border: 1px dashed #cbd5e1;
+    padding: 2.5mm;
+    height: 26mm;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    text-align: center;
+    break-inside: avoid;
+    page-break-inside: avoid;
+    overflow: hidden;
+  }
+}

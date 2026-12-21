@@ -1,0 +1,961 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import type {
+  InventoryBatch,
+  ProductDetail,
+  ProductUnit,
+  ProductWithUnits,
+  UserRole,
+} from '../../shared/types';
+import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
+
+const productsRoutes = new Hono<AppEnv>();
+
+const VALID_VAT_RATES = [-1, 0, 5, 8, 10] as const;
+
+function normalizeNullable(value?: string | null): string | null {
+  const trimmed = (value ?? '').trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function sanitizeProduct<T extends { cost_price?: number }>(product: T, role: UserRole): T {
+  if (role === 'cashier') {
+    const { cost_price: _hidden, ...rest } = product;
+    return rest as T;
+  }
+  return product;
+}
+
+function sanitizeBatches(batches: InventoryBatch[], role: UserRole): InventoryBatch[] {
+  if (role === 'cashier') {
+    return batches.map(({ cost_price: _hidden, ...rest }) => rest);
+  }
+  return batches;
+}
+
+async function generateNextSku(db: D1Database): Promise<string> {
+  const row = await db
+    .prepare(
+      `SELECT MAX(CAST(SUBSTR(sku, 3) AS INTEGER)) as max_num
+       FROM products
+       WHERE sku GLOB 'SP[0-9]*'`
+    )
+    .first<{ max_num: number | null }>();
+  const next = (row?.max_num ?? 0) + 1;
+  return `SP${String(next).padStart(4, '0')}`;
+}
+
+function todayCompact(): string {
+  const d = new Date();
+  return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(
+    d.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
+const unitInputSchema = z.object({
+  id: z.string().optional(),
+  unit_name: z.string().trim().min(1, 'Tên đơn vị tính không được trống').max(40),
+  conversion_rate: z.coerce.number().positive('Hệ số quy đổi phải lớn hơn 0'),
+  barcode: z.string().trim().max(64).optional().nullable(),
+  sell_price: z.coerce.number().int().min(0, 'Giá bán không được âm'),
+  is_base: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional().default(false),
+});
+
+const productCreateSchema = z.object({
+  sku: z.string().trim().max(50).optional().default(''),
+  name: z.string().trim().min(1, 'Tên hàng hóa không được để trống').max(200),
+  category_id: z.string().trim().optional().nullable(),
+  brand: z.string().trim().max(80).optional().default(''),
+  cost_price: z.coerce.number().int().min(0, 'Giá vốn không được âm').default(0),
+  vat_rate: z.coerce
+    .number()
+    .refine((v) => (VALID_VAT_RATES as readonly number[]).includes(v), {
+      message: 'Thuế suất VAT phải là KCT, 0%, 5%, 8% hoặc 10%',
+    })
+    .default(8),
+  min_stock: z.coerce.number().min(0).default(5),
+  track_batch: z.union([z.boolean(), z.number().int().min(0).max(1)]).default(1),
+  is_active: z.union([z.boolean(), z.number().int().min(0).max(1)]).default(1),
+  notes: z.string().trim().max(500).optional().default(''),
+  initial_stock: z.coerce.number().min(0).optional().default(0),
+  units: z.array(unitInputSchema).min(1, 'Phải có ít nhất 1 đơn vị tính'),
+});
+
+const productUpdateSchema = productCreateSchema.omit({ initial_stock: true });
+
+function validateUnits(
+  units: z.infer<typeof unitInputSchema>[]
+): { ok: true; normalized: { id?: string; unit_name: string; conversion_rate: number; barcode: string | null; sell_price: number; is_base: number }[] } | { ok: false; error: string } {
+  const normalized = units.map((u) => ({
+    id: u.id,
+    unit_name: u.unit_name.trim(),
+    conversion_rate: Number(u.conversion_rate),
+    barcode: normalizeNullable(u.barcode),
+    sell_price: Math.round(Number(u.sell_price)),
+    is_base: u.is_base === true || u.is_base === 1 ? 1 : 0,
+  }));
+
+  const baseUnits = normalized.filter((u) => u.is_base === 1);
+  if (baseUnits.length !== 1) {
+    return { ok: false, error: 'Phải có đúng 1 đơn vị tính cơ bản.' };
+  }
+  baseUnits[0].conversion_rate = 1;
+
+  for (const u of normalized) {
+    if (u.is_base === 0 && u.conversion_rate <= 1) {
+      return {
+        ok: false,
+        error: `Đơn vị quy đổi "${u.unit_name}" phải có hệ số quy đổi lớn hơn 1.`,
+      };
+    }
+  }
+
+  const seenNames = new Set<string>();
+  for (const u of normalized) {
+    const key = u.unit_name.toLowerCase();
+    if (seenNames.has(key)) {
+      return { ok: false, error: `Tên đơn vị "${u.unit_name}" bị trùng lặp.` };
+    }
+    seenNames.add(key);
+  }
+
+  const seenBarcodes = new Set<string>();
+  for (const u of normalized) {
+    if (u.barcode) {
+      if (seenBarcodes.has(u.barcode)) {
+        return { ok: false, error: `Mã vạch "${u.barcode}" bị trùng lặp trong cùng sản phẩm.` };
+      }
+      seenBarcodes.add(u.barcode);
+    }
+  }
+
+  return { ok: true, normalized };
+}
+
+async function attachUnits(
+  db: D1Database,
+  products: Omit<ProductWithUnits, 'units'>[],
+  role: UserRole
+): Promise<ProductWithUnits[]> {
+  if (products.length === 0) return [];
+
+  const ids = products.map((p) => p.id);
+  const unitsByProduct = new Map<string, ProductUnit[]>();
+
+  // Chunk IN (...) safely below SQLite parameter limits
+  const chunkSize = 80;
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const chunk = ids.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const { results } = await db
+      .prepare(
+        `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
+         FROM product_units
+         WHERE product_id IN (${placeholders})
+         ORDER BY is_base DESC, conversion_rate ASC`
+      )
+      .bind(...chunk)
+      .all<ProductUnit>();
+
+    for (const u of results) {
+      const list = unitsByProduct.get(u.product_id) ?? [];
+      list.push(u);
+      unitsByProduct.set(u.product_id, list);
+    }
+  }
+
+  return products.map((p) => ({
+    ...sanitizeProduct(p, role),
+    units: unitsByProduct.get(p.id) ?? [],
+  }));
+}
+
+productsRoutes.get('/', requireAuth, async (c) => {
+  const user = c.get('user');
+  const q = (c.req.query('q') ?? '').trim();
+  const categoryId = (c.req.query('category_id') ?? '').trim();
+  const status = (c.req.query('status') ?? 'active').trim();
+  const lowStock = c.req.query('low_stock') === '1';
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 50) || 50));
+  const offset = (page - 1) * limit;
+
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (status === 'active') {
+    where.push('p.is_active = 1');
+  } else if (status === 'inactive') {
+    where.push('p.is_active = 0');
+  }
+
+  if (categoryId === '__none__') {
+    where.push('p.category_id IS NULL');
+  } else if (categoryId) {
+    where.push('p.category_id = ?');
+    params.push(categoryId);
+  }
+
+  if (q) {
+    const like = `%${q}%`;
+    where.push(
+      `(p.name LIKE ? OR p.sku LIKE ? OR p.brand LIKE ? OR EXISTS (
+        SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?
+      ))`
+    );
+    params.push(like, like, like, like);
+  }
+
+  if (lowStock) {
+    where.push(
+      'COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) <= p.min_stock'
+    );
+  }
+
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+  const countRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) as total FROM products p ${whereClause}`
+  )
+    .bind(...params)
+    .first<{ total: number }>();
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
+            p.is_active, p.notes, p.created_at, p.updated_at,
+            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     ${whereClause}
+     ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC
+     LIMIT ? OFFSET ?`
+  )
+    .bind(...params, limit, offset)
+    .all<Omit<ProductWithUnits, 'units'>>();
+
+  const products = await attachUnits(c.env.DB, results, user.role);
+
+  return c.json({
+    products,
+    total: countRow?.total ?? 0,
+    page,
+    limit,
+  });
+});
+
+productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
+  const user = c.get('user');
+  const code = c.req.param('code').trim();
+  if (!code) {
+    return c.json({ error: 'Mã vạch không hợp lệ.' }, 400);
+  }
+
+  const matchedUnit = await c.env.DB.prepare(
+    `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
+     FROM product_units
+     WHERE barcode = ?`
+  )
+    .bind(code)
+    .first<ProductUnit>();
+
+  if (!matchedUnit) {
+    return c.json({ error: 'Không tìm thấy sản phẩm với mã vạch này.' }, 404);
+  }
+
+  const prodRow = await c.env.DB.prepare(
+    `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
+            p.is_active, p.notes, p.created_at, p.updated_at,
+            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ?`
+  )
+    .bind(matchedUnit.product_id)
+    .first<Omit<ProductWithUnits, 'units'>>();
+
+  if (!prodRow) {
+    return c.json({ error: 'Không tìm thấy sản phẩm.' }, 404);
+  }
+
+  const [product] = await attachUnits(c.env.DB, [prodRow], user.role);
+  return c.json({
+    product,
+    matched_unit: matchedUnit,
+  });
+});
+
+productsRoutes.get('/:id', requireAuth, async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+
+  const prodRow = await c.env.DB.prepare(
+    `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
+            p.is_active, p.notes, p.created_at, p.updated_at,
+            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ?`
+  )
+    .bind(id)
+    .first<Omit<ProductWithUnits, 'units'>>();
+
+  if (!prodRow) {
+    return c.json({ error: 'Không tìm thấy sản phẩm.' }, 404);
+  }
+
+  const [withUnits] = await attachUnits(c.env.DB, [prodRow], user.role);
+  const { results: batches } = await c.env.DB.prepare(
+    `SELECT id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at
+     FROM inventory_batches
+     WHERE product_id = ?
+     ORDER BY CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END, expiry_date ASC, created_at ASC`
+  )
+    .bind(id)
+    .all<InventoryBatch>();
+
+  const detail: ProductDetail = {
+    ...withUnits,
+    batches: sanitizeBatches(batches, user.role),
+  };
+
+  return c.json({ product: detail });
+});
+
+productsRoutes.post('/', requireAuth, requireRole('admin', 'warehouse'), async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => null);
+  const parsed = productCreateSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues[0]?.message ?? 'Thông tin sản phẩm không hợp lệ.' },
+      400
+    );
+  }
+
+  const unitCheck = validateUnits(parsed.data.units);
+  if (!unitCheck.ok) {
+    return c.json({ error: unitCheck.error }, 400);
+  }
+
+  const data = parsed.data;
+  const sku = data.sku ? data.sku.trim() : await generateNextSku(c.env.DB);
+  const dupSku = await c.env.DB.prepare('SELECT id FROM products WHERE sku = ?')
+    .bind(sku)
+    .first<{ id: string }>();
+  if (dupSku) {
+    return c.json({ error: `Mã SKU "${sku}" đã tồn tại.` }, 409);
+  }
+
+  for (const u of unitCheck.normalized) {
+    if (u.barcode) {
+      const dupBc = await c.env.DB.prepare(
+        'SELECT id FROM product_units WHERE barcode = ?'
+      )
+        .bind(u.barcode)
+        .first<{ id: string }>();
+      if (dupBc) {
+        return c.json({ error: `Mã vạch "${u.barcode}" đã được dùng cho sản phẩm khác.` }, 409);
+      }
+    }
+  }
+
+  const baseUnit = unitCheck.normalized.find((u) => u.is_base === 1)!;
+  const productId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const trackBatch = data.track_batch === true || data.track_batch === 1 ? 1 : 0;
+  const isActive = data.is_active === true || data.is_active === 1 ? 1 : 0;
+  const categoryId = normalizeNullable(data.category_id);
+
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `INSERT INTO products (id, sku, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      productId,
+      sku,
+      data.name,
+      categoryId,
+      data.brand,
+      baseUnit.unit_name,
+      data.cost_price,
+      data.vat_rate,
+      data.min_stock,
+      trackBatch,
+      isActive,
+      data.notes,
+      now,
+      now
+    ),
+  ];
+
+  const createdUnits: ProductUnit[] = [];
+  for (const u of unitCheck.normalized) {
+    const unitId = crypto.randomUUID();
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(unitId, productId, u.unit_name, u.conversion_rate, u.barcode, u.sell_price, u.is_base)
+    );
+    createdUnits.push({
+      id: unitId,
+      product_id: productId,
+      unit_name: u.unit_name,
+      conversion_rate: u.conversion_rate,
+      barcode: u.barcode,
+      sell_price: u.sell_price,
+      is_base: u.is_base,
+    });
+  }
+
+  const initialStock = Number(data.initial_stock ?? 0);
+  if (initialStock > 0) {
+    const batchId = crypto.randomUUID();
+    const batchCode = `INIT-${todayCompact()}`;
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+      ).bind(batchId, productId, batchCode, initialStock, data.cost_price, now, now),
+      c.env.DB.prepare(
+        `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+         VALUES (?, ?, ?, 'adjust', ?, ?, ?, 'Tồn kho ban đầu', ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        productId,
+        batchId,
+        initialStock,
+        data.cost_price,
+        batchCode,
+        user.id,
+        now
+      )
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+
+  return c.json(
+    {
+      product: {
+        id: productId,
+        sku,
+        name: data.name,
+        category_id: categoryId,
+        brand: data.brand,
+        base_unit: baseUnit.unit_name,
+        cost_price: data.cost_price,
+        vat_rate: data.vat_rate,
+        min_stock: data.min_stock,
+        track_batch: trackBatch,
+        is_active: isActive,
+        notes: data.notes,
+        total_stock: initialStock,
+        units: createdUnits,
+        created_at: now,
+        updated_at: now,
+      },
+      message: 'Đã thêm sản phẩm mới.',
+    },
+    201
+  );
+});
+
+productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async (c) => {
+  const id = c.req.param('id');
+  const existing = await c.env.DB.prepare('SELECT id, sku FROM products WHERE id = ?')
+    .bind(id)
+    .first<{ id: string; sku: string }>();
+  if (!existing) {
+    return c.json({ error: 'Không tìm thấy sản phẩm.' }, 404);
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = productUpdateSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues[0]?.message ?? 'Thông tin sản phẩm không hợp lệ.' },
+      400
+    );
+  }
+
+  const unitCheck = validateUnits(parsed.data.units);
+  if (!unitCheck.ok) {
+    return c.json({ error: unitCheck.error }, 400);
+  }
+
+  const data = parsed.data;
+  const sku = data.sku ? data.sku.trim() : existing.sku;
+  const dupSku = await c.env.DB.prepare('SELECT id FROM products WHERE sku = ? AND id != ?')
+    .bind(sku, id)
+    .first<{ id: string }>();
+  if (dupSku) {
+    return c.json({ error: `Mã SKU "${sku}" đã được dùng cho sản phẩm khác.` }, 409);
+  }
+
+  for (const u of unitCheck.normalized) {
+    if (u.barcode) {
+      const dupBc = await c.env.DB.prepare(
+        'SELECT id, product_id FROM product_units WHERE barcode = ? AND product_id != ?'
+      )
+        .bind(u.barcode, id)
+        .first<{ id: string; product_id: string }>();
+      if (dupBc) {
+        return c.json({ error: `Mã vạch "${u.barcode}" đã được dùng cho sản phẩm khác.` }, 409);
+      }
+    }
+  }
+
+  const { results: currentUnits } = await c.env.DB.prepare(
+    'SELECT id FROM product_units WHERE product_id = ?'
+  )
+    .bind(id)
+    .all<{ id: string }>();
+  const currentIds = new Set(currentUnits.map((u) => u.id));
+  const incomingIds = new Set(
+    unitCheck.normalized.map((u) => u.id).filter((uid): uid is string => Boolean(uid && currentIds.has(uid)))
+  );
+
+  // Check if removed units are referenced in orders or purchase orders
+  const toRemove = [...currentIds].filter((uid) => !incomingIds.has(uid));
+  for (const remId of toRemove) {
+    const usedInOrder = await c.env.DB.prepare(
+      'SELECT COUNT(*) as c FROM order_items WHERE unit_id = ?'
+    )
+      .bind(remId)
+      .first<{ c: number }>();
+    const usedInPo = await c.env.DB.prepare(
+      'SELECT COUNT(*) as c FROM purchase_order_items WHERE unit_id = ?'
+    )
+      .bind(remId)
+      .first<{ c: number }>();
+    if ((usedInOrder?.c ?? 0) > 0 || (usedInPo?.c ?? 0) > 0) {
+      return c.json(
+        { error: 'Không thể xóa đơn vị tính đã phát sinh giao dịch bán/nhập hàng.' },
+        400
+      );
+    }
+  }
+
+  const baseUnit = unitCheck.normalized.find((u) => u.is_base === 1)!;
+  const now = new Date().toISOString();
+  const trackBatch = data.track_batch === true || data.track_batch === 1 ? 1 : 0;
+  const isActive = data.is_active === true || data.is_active === 1 ? 1 : 0;
+  const categoryId = normalizeNullable(data.category_id);
+
+  // Clear barcodes on existing units first to avoid UNIQUE swap conflict within same product
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `UPDATE products
+       SET sku = ?, name = ?, category_id = ?, brand = ?, base_unit = ?, cost_price = ?,
+           vat_rate = ?, min_stock = ?, track_batch = ?, is_active = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    ).bind(
+      sku,
+      data.name,
+      categoryId,
+      data.brand,
+      baseUnit.unit_name,
+      data.cost_price,
+      data.vat_rate,
+      data.min_stock,
+      trackBatch,
+      isActive,
+      data.notes,
+      now,
+      id
+    ),
+    c.env.DB.prepare('UPDATE product_units SET barcode = NULL WHERE product_id = ?').bind(id),
+  ];
+
+  for (const remId of toRemove) {
+    stmts.push(c.env.DB.prepare('DELETE FROM product_units WHERE id = ?').bind(remId));
+  }
+
+  for (const u of unitCheck.normalized) {
+    if (u.id && currentIds.has(u.id)) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE product_units
+           SET unit_name = ?, conversion_rate = ?, barcode = ?, sell_price = ?, is_base = ?
+           WHERE id = ? AND product_id = ?`
+        ).bind(u.unit_name, u.conversion_rate, u.barcode, u.sell_price, u.is_base, u.id, id)
+      );
+    } else {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          id,
+          u.unit_name,
+          u.conversion_rate,
+          u.barcode,
+          u.sell_price,
+          u.is_base
+        )
+      );
+    }
+  }
+
+  await c.env.DB.batch(stmts);
+  return c.json({ ok: true, message: 'Đã cập nhật sản phẩm.' });
+});
+
+productsRoutes.delete('/:id', requireAuth, requireRole('admin', 'warehouse'), async (c) => {
+  const id = c.req.param('id');
+  const existing = await c.env.DB.prepare('SELECT id FROM products WHERE id = ?')
+    .bind(id)
+    .first<{ id: string }>();
+  if (!existing) {
+    return c.json({ error: 'Không tìm thấy sản phẩm.' }, 404);
+  }
+
+  const orderRef = await c.env.DB.prepare('SELECT COUNT(*) as c FROM order_items WHERE product_id = ?')
+    .bind(id)
+    .first<{ c: number }>();
+  const poRef = await c.env.DB.prepare(
+    'SELECT COUNT(*) as c FROM purchase_order_items WHERE product_id = ?'
+  )
+    .bind(id)
+    .first<{ c: number }>();
+  const movRef = await c.env.DB.prepare(
+    'SELECT COUNT(*) as c FROM stock_movements WHERE product_id = ?'
+  )
+    .bind(id)
+    .first<{ c: number }>();
+
+  if ((orderRef?.c ?? 0) > 0 || (poRef?.c ?? 0) > 0 || (movRef?.c ?? 0) > 0) {
+    await c.env.DB.prepare('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?')
+      .bind(new Date().toISOString(), id)
+      .run();
+    return c.json({
+      ok: true,
+      soft_deleted: true,
+      message: 'Sản phẩm đã phát sinh giao dịch nên đã chuyển sang trạng thái Ngừng kinh doanh.',
+    });
+  }
+
+  await c.env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run();
+  return c.json({ ok: true, soft_deleted: false, message: 'Đã xóa sản phẩm.' });
+});
+
+const importRowSchema = z.object({
+  sku: z.string().trim().optional().default(''),
+  name: z.string().trim().optional().default(''),
+  barcode: z.string().trim().optional().default(''),
+  category_name: z.string().trim().optional().default(''),
+  brand: z.string().trim().optional().default(''),
+  base_unit: z.string().trim().optional().default('Cái'),
+  cost_price: z.coerce.number().min(0).optional().default(0),
+  sell_price: z.coerce.number().min(0).optional().default(0),
+  initial_stock: z.coerce.number().min(0).optional().default(0),
+  vat_rate: z.coerce.number().optional().default(8),
+  min_stock: z.coerce.number().min(0).optional().default(5),
+  extra_unit_name: z.string().trim().optional().default(''),
+  extra_conversion_rate: z.coerce.number().optional().default(0),
+  extra_sell_price: z.coerce.number().min(0).optional().default(0),
+  extra_barcode: z.string().trim().optional().default(''),
+});
+
+const importSchema = z.object({
+  mode: z.enum(['upsert', 'skip_existing']).default('upsert'),
+  rows: z.array(importRowSchema).min(1).max(500),
+});
+
+function normalizeVatRate(val: number): number {
+  if ((VALID_VAT_RATES as readonly number[]).includes(val)) return val;
+  if (val < 0) return -1;
+  return 8;
+}
+
+productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => null);
+  const parsed = importSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu import không hợp lệ.' }, 400);
+  }
+
+  const { mode, rows } = parsed.data;
+  const now = new Date().toISOString();
+  const batchCode = `IMP-${todayCompact()}`;
+
+  // Preload categories cache (lowercase name -> id)
+  const { results: catRows } = await c.env.DB.prepare('SELECT id, name FROM categories').all<{
+    id: string;
+    name: string;
+  }>();
+  const catMap = new Map<string, string>();
+  for (const cat of catRows) {
+    catMap.set(cat.name.toLowerCase(), cat.id);
+  }
+
+  // Track next auto SKU counter
+  const maxSkuRow = await c.env.DB.prepare(
+    `SELECT MAX(CAST(SUBSTR(sku, 3) AS INTEGER)) as max_num FROM products WHERE sku GLOB 'SP[0-9]*'`
+  ).first<{ max_num: number | null }>();
+  let nextSkuNum = (maxSkuRow?.max_num ?? 0) + 1;
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+  const errors: { row: number; message: string }[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const rowNum = i + 1;
+    try {
+      if (!r.name) {
+        errors.push({ row: rowNum, message: 'Thiếu tên sản phẩm' });
+        continue;
+      }
+
+      // Resolve category
+      let categoryId: string | null = null;
+      if (r.category_name) {
+        const key = r.category_name.toLowerCase();
+        const cached = catMap.get(key);
+        if (cached) {
+          categoryId = cached;
+        } else {
+          const newCatId = crypto.randomUUID();
+          await c.env.DB.prepare(
+            'INSERT INTO categories (id, name, description, created_at) VALUES (?, ?, ?, ?)'
+          )
+            .bind(newCatId, r.category_name, '', now)
+            .run();
+          catMap.set(key, newCatId);
+          categoryId = newCatId;
+        }
+      }
+
+      const cleanBarcode = normalizeNullable(r.barcode);
+      const cleanExtraBarcode = normalizeNullable(r.extra_barcode);
+      const vatRate = normalizeVatRate(r.vat_rate);
+      const costPrice = Math.round(r.cost_price);
+      const sellPrice = Math.round(r.sell_price);
+      const baseUnitName = r.base_unit || 'Cái';
+
+      // Match existing product by SKU or barcode
+      let existingId: string | null = null;
+      if (r.sku) {
+        const bySku = await c.env.DB.prepare('SELECT id FROM products WHERE sku = ?')
+          .bind(r.sku)
+          .first<{ id: string }>();
+        if (bySku) existingId = bySku.id;
+      }
+      if (!existingId && cleanBarcode) {
+        const byBc = await c.env.DB.prepare(
+          'SELECT product_id FROM product_units WHERE barcode = ?'
+        )
+          .bind(cleanBarcode)
+          .first<{ product_id: string }>();
+        if (byBc) existingId = byBc.product_id;
+      }
+
+      if (existingId) {
+        if (mode === 'skip_existing') {
+          skipped++;
+          continue;
+        }
+
+        const stmts: D1PreparedStatement[] = [
+          c.env.DB.prepare(
+            `UPDATE products
+             SET name = ?, category_id = COALESCE(?, category_id),
+                 brand = CASE WHEN ? != '' THEN ? ELSE brand END,
+                 base_unit = ?, cost_price = ?, vat_rate = ?, min_stock = ?, updated_at = ?
+             WHERE id = ?`
+          ).bind(
+            r.name,
+            categoryId,
+            r.brand,
+            r.brand,
+            baseUnitName,
+            costPrice,
+            vatRate,
+            r.min_stock,
+            now,
+            existingId
+          ),
+        ];
+
+        // Check barcode conflict before updating base unit
+        let safeBaseBc: string | null = cleanBarcode;
+        if (safeBaseBc) {
+          const conflict = await c.env.DB.prepare(
+            'SELECT id FROM product_units WHERE barcode = ? AND product_id != ?'
+          )
+            .bind(safeBaseBc, existingId)
+            .first<{ id: string }>();
+          if (conflict) {
+            safeBaseBc = null;
+          }
+        }
+
+        stmts.push(
+          c.env.DB.prepare(
+            `UPDATE product_units
+             SET unit_name = ?, sell_price = ?, barcode = COALESCE(?, barcode)
+             WHERE product_id = ? AND is_base = 1`
+          ).bind(baseUnitName, sellPrice, safeBaseBc, existingId)
+        );
+
+        // Optional extra conversion unit
+        if (r.extra_unit_name && r.extra_conversion_rate > 1) {
+          let safeExtraBc: string | null = cleanExtraBarcode;
+          if (safeExtraBc) {
+            const conflict = await c.env.DB.prepare(
+              'SELECT id FROM product_units WHERE barcode = ? AND product_id != ?'
+            )
+              .bind(safeExtraBc, existingId)
+              .first<{ id: string }>();
+            if (conflict) safeExtraBc = null;
+          }
+          const existUnit = await c.env.DB.prepare(
+            'SELECT id FROM product_units WHERE product_id = ? AND LOWER(unit_name) = LOWER(?)'
+          )
+            .bind(existingId, r.extra_unit_name)
+            .first<{ id: string }>();
+          if (existUnit) {
+            stmts.push(
+              c.env.DB.prepare(
+                `UPDATE product_units
+                 SET conversion_rate = ?, sell_price = ?, barcode = COALESCE(?, barcode)
+                 WHERE id = ?`
+              ).bind(
+                r.extra_conversion_rate,
+                Math.round(r.extra_sell_price),
+                safeExtraBc,
+                existUnit.id
+              )
+            );
+          } else {
+            stmts.push(
+              c.env.DB.prepare(
+                `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
+                 VALUES (?, ?, ?, ?, ?, ?, 0)`
+              ).bind(
+                crypto.randomUUID(),
+                existingId,
+                r.extra_unit_name,
+                r.extra_conversion_rate,
+                safeExtraBc,
+                Math.round(r.extra_sell_price)
+              )
+            );
+          }
+        }
+
+        await c.env.DB.batch(stmts);
+        updated++;
+      } else {
+        // Create new product
+        let sku = r.sku;
+        if (!sku) {
+          sku = `SP${String(nextSkuNum++).padStart(4, '0')}`;
+        }
+        const newId = crypto.randomUUID();
+
+        // Check barcode conflict
+        let safeBaseBc: string | null = cleanBarcode;
+        if (safeBaseBc) {
+          const conflict = await c.env.DB.prepare(
+            'SELECT id FROM product_units WHERE barcode = ?'
+          )
+            .bind(safeBaseBc)
+            .first<{ id: string }>();
+          if (conflict) safeBaseBc = null;
+        }
+
+        const stmts: D1PreparedStatement[] = [
+          c.env.DB.prepare(
+            `INSERT INTO products (id, sku, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, '', ?, ?)`
+          ).bind(
+            newId,
+            sku,
+            r.name,
+            categoryId,
+            r.brand,
+            baseUnitName,
+            costPrice,
+            vatRate,
+            r.min_stock,
+            now,
+            now
+          ),
+          c.env.DB.prepare(
+            `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
+             VALUES (?, ?, ?, 1, ?, ?, 1)`
+          ).bind(crypto.randomUUID(), newId, baseUnitName, safeBaseBc, sellPrice),
+        ];
+
+        if (r.extra_unit_name && r.extra_conversion_rate > 1) {
+          let safeExtraBc: string | null = cleanExtraBarcode;
+          if (safeExtraBc) {
+            const conflict = await c.env.DB.prepare(
+              'SELECT id FROM product_units WHERE barcode = ?'
+            )
+              .bind(safeExtraBc)
+              .first<{ id: string }>();
+            if (conflict || safeExtraBc === safeBaseBc) safeExtraBc = null;
+          }
+          stmts.push(
+            c.env.DB.prepare(
+              `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
+               VALUES (?, ?, ?, ?, ?, ?, 0)`
+            ).bind(
+              crypto.randomUUID(),
+              newId,
+              r.extra_unit_name,
+              r.extra_conversion_rate,
+              safeExtraBc,
+              Math.round(r.extra_sell_price)
+            )
+          );
+        }
+
+        if (r.initial_stock > 0) {
+          const batchId = crypto.randomUUID();
+          stmts.push(
+            c.env.DB.prepare(
+              `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+               VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+            ).bind(batchId, newId, batchCode, r.initial_stock, costPrice, now, now),
+            c.env.DB.prepare(
+              `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+               VALUES (?, ?, ?, 'adjust', ?, ?, ?, 'Import từ Excel', ?, ?)`
+            ).bind(
+              crypto.randomUUID(),
+              newId,
+              batchId,
+              r.initial_stock,
+              costPrice,
+              batchCode,
+              user.id,
+              now
+            )
+          );
+        }
+
+        await c.env.DB.batch(stmts);
+        created++;
+      }
+    } catch (err) {
+      errors.push({
+        row: rowNum,
+        message: err instanceof Error ? err.message : 'Lỗi không xác định',
+      });
+    }
+  }
+
+  return c.json({ created, updated, skipped, errors });
+});
+
+export default productsRoutes;

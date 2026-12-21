@@ -8,6 +8,8 @@ import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import UsersPage from './pages/UsersPage';
 import SettingsPage from './pages/SettingsPage';
+import ProductsPage from './pages/ProductsPage';
+import CustomersPage from './pages/CustomersPage';
 import ComingSoonPage from './pages/ComingSoonPage';
 
 function LoadingScreen() {
@@ -118,17 +120,7 @@ function AppRoutes() {
         path="/products"
         element={
           <ProtectedRoute roles={['admin', 'warehouse']}>
-            <ComingSoonPage
-              title="Hàng hóa & Mã vạch"
-              phase="Giai đoạn 2"
-              version="v0.2.0"
-              features={[
-                'Quản lý nhóm hàng, thuế suất VAT từng mặt hàng (KCT, 0%, 5%, 8%, 10%)',
-                'Đa đơn vị tính tự quy đổi tồn kho (Lon / Lốc 6 / Thùng 24) kèm mã vạch riêng',
-                'Import danh sách sản phẩm, khách hàng, NCC từ file Excel xuất từ Sapo',
-                'In tem mã vạch chuẩn siêu thị 35×22mm (2 tem/hàng)',
-              ]}
-            />
+            <ProductsPage />
           </ProtectedRoute>
         }
       />
@@ -154,16 +146,7 @@ function AppRoutes() {
         path="/customers"
         element={
           <ProtectedRoute roles={['admin', 'cashier']}>
-            <ComingSoonPage
-              title="Khách hàng & Tích điểm"
-              phase="Giai đoạn 2"
-              version="v0.2.0"
-              features={[
-                'Danh sách khách hàng thân thiết, import Excel từ Sapo',
-                'Tích điểm theo doanh số và quy đổi điểm khi thanh toán ở POS',
-                'Theo dõi lịch sử mua hàng & công nợ khách hàng',
-              ]}
-            />
+            <CustomersPage />
           </ProtectedRoute>
         }
       />

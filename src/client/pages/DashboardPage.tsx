@@ -1,9 +1,10 @@
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   TrendingUp,
-  ShoppingBag,
+  Package,
   AlertTriangle,
-  Wallet,
+  Users,
   CheckCircle2,
   Clock,
   Settings,
@@ -11,10 +12,10 @@ import {
   ArrowRight,
   Database,
 } from 'lucide-react';
-import { ROLE_LABELS } from '../../shared/types';
+import { ROLE_LABELS, type DashboardSummary } from '../../shared/types';
 import { APP_VERSION } from '../../shared/version';
 import { useAuth } from '../context/AuthContext';
-import { formatVnd } from '../lib/api';
+import { apiFetch, formatVnd } from '../lib/api';
 
 const ROADMAP = [
   {
@@ -29,7 +30,7 @@ const ROADMAP = [
     version: 'v0.2.0',
     title: 'Hàng hóa, Đa đơn vị tính, Import Sapo & In tem',
     desc: 'Quy đổi Lon/Lốc/Thùng, thuế VAT từng SP, nhập Excel từ Sapo, in tem mã vạch 35×22mm.',
-    done: false,
+    done: true,
   },
   {
     phase: 'Giai đoạn 3',
@@ -56,34 +57,49 @@ const ROADMAP = [
 
 export default function DashboardPage() {
   const { user, store } = useAuth();
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<DashboardSummary>('/api/dashboard/summary')
+      .then((res) => {
+        if (active) setSummary(res);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const kpis = [
     {
       label: 'Doanh thu hôm nay',
-      value: formatVnd(0),
+      value: formatVnd(summary?.today_sales ?? 0),
       hint: 'Kết nối tự động ở Giai đoạn 3',
       icon: TrendingUp,
       color: 'bg-blue-50 text-[#0088ff]',
     },
     {
-      label: 'Đơn hàng hôm nay',
-      value: '0',
-      hint: 'Chưa có giao dịch',
-      icon: ShoppingBag,
+      label: 'Hàng hóa đang bán',
+      value: String(summary?.total_products ?? 0),
+      hint: `${summary?.total_categories ?? 0} nhóm hàng`,
+      icon: Package,
       color: 'bg-emerald-50 text-emerald-600',
     },
     {
-      label: 'Cảnh báo cận date / sắp hết',
-      value: '0',
-      hint: 'Kích hoạt ở Giai đoạn 4',
+      label: 'Sản phẩm sắp hết tồn',
+      value: String(summary?.low_stock_products ?? 0),
+      hint: 'Dưới hoặc bằng định mức tối thiểu',
       icon: AlertTriangle,
       color: 'bg-amber-50 text-amber-600',
     },
     {
-      label: 'Lợi nhuận ròng tháng',
-      value: formatVnd(0),
-      hint: 'Tổng hợp ở Giai đoạn 5',
-      icon: Wallet,
+      label: 'Khách hàng thân thiết',
+      value: String(summary?.total_customers ?? 0),
+      hint: `${summary?.total_suppliers ?? 0} nhà cung cấp`,
+      icon: Users,
       color: 'bg-violet-50 text-violet-600',
     },
   ];

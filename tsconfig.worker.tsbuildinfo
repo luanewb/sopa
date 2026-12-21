@@ -1,1 +1,0 @@
-{"root":["./src/worker/index.ts","./src/worker/lib/crypto.ts","./src/worker/middleware/auth.ts","./src/worker/routes/auth.ts","./src/worker/routes/settings.ts","./src/worker/routes/users.ts","./src/shared/types.ts","./src/shared/version.ts","./worker-configuration.d.ts"],"version":"5.9.3"}

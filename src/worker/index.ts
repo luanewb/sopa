@@ -4,6 +4,11 @@ import type { AppEnv } from './middleware/auth';
 import authRoutes from './routes/auth';
 import settingsRoutes from './routes/settings';
 import usersRoutes from './routes/users';
+import categoriesRoutes from './routes/categories';
+import productsRoutes from './routes/products';
+import customersRoutes from './routes/customers';
+import suppliersRoutes from './routes/suppliers';
+import dashboardRoutes from './routes/dashboard';
 
 const app = new Hono<AppEnv>();
 
@@ -44,6 +49,11 @@ app.get('/api/health', async (c) => {
 app.route('/api/auth', authRoutes);
 app.route('/api/settings', settingsRoutes);
 app.route('/api/users', usersRoutes);
+app.route('/api/categories', categoriesRoutes);
+app.route('/api/products', productsRoutes);
+app.route('/api/customers', customersRoutes);
+app.route('/api/suppliers', suppliersRoutes);
+app.route('/api/dashboard', dashboardRoutes);
 
 app.all('/api/*', (c) => {
   return c.json({ error: 'API không tồn tại.' }, 404);
