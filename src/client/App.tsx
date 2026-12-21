@@ -15,7 +15,8 @@ import OrdersPage from './pages/OrdersPage';
 import InventoryPage from './pages/InventoryPage';
 import SuppliersPage from './pages/SuppliersPage';
 import PromotionsPage from './pages/PromotionsPage';
-import ComingSoonPage from './pages/ComingSoonPage';
+import CashbookPage from './pages/CashbookPage';
+import ReportsPage from './pages/ReportsPage';
 
 function LoadingScreen() {
   return (
@@ -146,16 +147,7 @@ function AppRoutes() {
         path="/cashbook"
         element={
           <ProtectedRoute roles={['admin']}>
-            <ComingSoonPage
-              title="Sổ quỹ Thu – Chi & Chi phí"
-              phase="Giai đoạn 5"
-              version="v0.5.0"
-              features={[
-                'Ghi nhận chi phí vận hành: điện, nước, mặt bằng, lương, phí thẻ / ship',
-                'Tự động đồng bộ phiếu thu bán hàng & phiếu chi nhập hàng',
-                'Theo dõi tồn quỹ tiền mặt và chuyển khoản theo thời gian thực',
-              ]}
-            />
+            <CashbookPage />
           </ProtectedRoute>
         }
       />
@@ -163,17 +155,7 @@ function AppRoutes() {
         path="/reports"
         element={
           <ProtectedRoute roles={['admin']}>
-            <ComingSoonPage
-              title="Báo cáo Lãi – Lỗ, Thuế VAT & Thông tư 88"
-              phase="Giai đoạn 5"
-              version="v1.0.0"
-              features={[
-                'Báo cáo P&L: Doanh thu thuần − Giá vốn − Chi phí = Lãi ròng thực tế',
-                'Bảng kê thuế VAT đầu ra / đầu vào theo từng mức thuế suất',
-                'Xuất Excel sổ sách theo Thông tư 88/2021/TT-BTC (S1, S2, S3, S6-HKD)',
-                'Kết nối API phát hành Hóa đơn điện tử máy tính tiền',
-              ]}
-            />
+            <ReportsPage />
           </ProtectedRoute>
         }
       />

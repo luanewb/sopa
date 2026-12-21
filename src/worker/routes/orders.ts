@@ -8,6 +8,7 @@ import type {
   UserRole,
 } from '../../shared/types';
 import { compactDateKey, getVietnamDateKey, getVietnamDayRangeUtc } from '../lib/dates';
+import { issueEinvoice } from '../lib/einvoice';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const ordersRoutes = new Hono<AppEnv>();
@@ -829,6 +830,39 @@ ordersRoutes.post('/:id/return', async (c) => {
   await c.env.DB.batch(stmts);
   const detail = await loadOrderDetail(c.env.DB, retOrderId, user.role);
   return c.json({ order: detail, message: `Đã lập phiếu trả hàng ${retOrderCode}.` }, 201);
+});
+
+ordersRoutes.post('/:id/einvoice', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const order = await loadOrderDetail(c.env.DB, id, user.role);
+  if (!order || order.order_type !== 'sale' || order.status === 'cancelled') {
+    return c.json({ error: 'Không tìm thấy hóa đơn bán hàng hợp lệ.' }, 404);
+  }
+  if (order.einvoice_status === 'issued' || order.einvoice_status === 'issued_sandbox') {
+    return c.json({ error: `Đơn hàng này đã xuất HĐĐT số ${order.einvoice_number}.` }, 409);
+  }
+
+  const store = await c.env.DB.prepare('SELECT * FROM store_settings WHERE id = 1').first<StoreSettings>();
+  if (!store) {
+    return c.json({ error: 'Chưa tìm thấy cài đặt cửa hàng.' }, 500);
+  }
+
+  const result = await issueEinvoice(store, order);
+  if (!result.ok) {
+    return c.json({ error: result.error }, 400);
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE orders
+     SET einvoice_status = ?, einvoice_number = ?, einvoice_cqt_code = ?, einvoice_lookup_url = ?
+     WHERE id = ?`
+  )
+    .bind(result.status, result.number, result.cqt_code, result.lookup_url, id)
+    .run();
+
+  const updated = await loadOrderDetail(c.env.DB, id, user.role);
+  return c.json({ order: updated, message: result.message });
 });
 
 export default ordersRoutes;

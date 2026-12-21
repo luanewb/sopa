@@ -175,6 +175,10 @@ export interface DashboardSummary {
   total_suppliers: number;
   today_sales: number;
   today_orders: number;
+  month_sales: number;
+  month_net_profit?: number;
+  last_7_days: { date: string; label: string; sales: number; orders: number }[];
+  top_products_month: { product_name: string; qty_sold: number; revenue: number }[];
 }
 
 export interface Shift {
@@ -347,4 +351,117 @@ export interface Promotion {
   end_date: string;
   is_active: number;
   created_at: string;
+}
+
+export const CASHBOOK_CATEGORIES: Record<string, string> = {
+  ban_hang: 'Bán hàng POS',
+  thu_no_kh: 'Thu nợ khách hàng',
+  thu_khac: 'Thu khác',
+  nhap_hang: 'Nhập hàng NCC',
+  tra_no_ncc: 'Trả nợ NCC',
+  tra_hang: 'Hoàn tiền trả hàng',
+  dien_nuoc: 'Điện, nước, internet',
+  mat_bang: 'Thuê mặt bằng',
+  luong: 'Lương nhân viên',
+  phi_giao_dich: 'Phí thẻ / giao hàng',
+  chi_khac: 'Chi vận hành khác',
+};
+
+export interface CashbookTransaction {
+  id: string;
+  tx_code: string;
+  tx_type: 'income' | 'expense';
+  category: string;
+  amount: number;
+  payment_method: 'cash' | 'transfer' | 'card';
+  reference_id: string;
+  description: string;
+  user_id: string | null;
+  user_name?: string | null;
+  tx_date: string;
+  created_at: string;
+}
+
+export interface CashbookSummary {
+  total_income: number;
+  total_expense: number;
+  net_flow: number;
+  cash_balance: number;
+  transfer_balance: number;
+  card_balance: number;
+}
+
+export interface PnlReport {
+  from: string;
+  to: string;
+  gross_revenue: number;
+  returns_total: number;
+  net_revenue: number;
+  cogs: number;
+  gross_profit: number;
+  operating_expenses: number;
+  disposal_loss: number;
+  net_profit: number;
+  order_count: number;
+  return_count: number;
+  expense_breakdown: { category: string; amount: number }[];
+  daily: { date: string; revenue: number; orders: number }[];
+  top_products: { product_name: string; product_sku: string; qty_sold: number; revenue: number }[];
+}
+
+export interface VatRateRow {
+  vat_rate: number;
+  taxable_amount: number;
+  vat_amount: number;
+}
+
+export interface VatReport {
+  from: string;
+  to: string;
+  output_by_rate: VatRateRow[];
+  input_by_rate: VatRateRow[];
+  total_output_vat: number;
+  total_input_vat: number;
+  net_vat_payable: number;
+}
+
+export interface Tt88Report {
+  from: string;
+  to: string;
+  s1_revenue: {
+    tx_date: string;
+    order_code: string;
+    description: string;
+    revenue: number;
+    vat_amount: number;
+    notes: string;
+  }[];
+  s2_inventory: {
+    sku: string;
+    name: string;
+    unit: string;
+    opening_qty: number;
+    in_qty: number;
+    out_qty: number;
+    closing_qty: number;
+    unit_cost: number;
+    closing_value: number;
+  }[];
+  s3_expenses: {
+    tx_date: string;
+    tx_code: string;
+    category: string;
+    description: string;
+    amount: number;
+    payment_method: string;
+  }[];
+  opening_cash: number;
+  s6_cash: {
+    tx_date: string;
+    tx_code: string;
+    description: string;
+    income: number;
+    expense: number;
+    balance: number;
+  }[];
 }

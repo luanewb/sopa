@@ -6,6 +6,7 @@ import {
   ReceiptText,
   Clock,
   X,
+  FileCheck2,
 } from 'lucide-react';
 import type { Order, OrderDetail, Shift } from '../../shared/types';
 import { ApiError, apiFetch, formatDateTime, formatVnd } from '../lib/api';
@@ -43,6 +44,8 @@ export default function OrdersPage() {
   const [refundMethod, setRefundMethod] = useState<'cash' | 'transfer'>('cash');
   const [returnNotes, setReturnNotes] = useState('');
   const [returning, setReturning] = useState(false);
+  const [issuingId, setIssuingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
@@ -126,6 +129,25 @@ export default function OrdersPage() {
     }
   }
 
+  async function handleIssueEinvoice(orderId: string) {
+    setError('');
+    setNotice('');
+    setIssuingId(orderId);
+    try {
+      const res = await apiFetch<{ order: OrderDetail; message: string }>(
+        `/api/orders/${orderId}/einvoice`,
+        { method: 'POST' }
+      );
+      setNotice(res.message);
+      setTimeout(() => setNotice(''), 4000);
+      void loadOrders();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Không thể phát hành HĐĐT.');
+    } finally {
+      setIssuingId(null);
+    }
+  }
+
   async function submitReturn() {
     if (!returnTarget) return;
     const items = Object.entries(returnQtys)
@@ -196,6 +218,11 @@ export default function OrdersPage() {
       {error && (
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
           {error}
+        </div>
+      )}
+      {notice && (
+        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-700 font-medium">
+          {notice}
         </div>
       )}
 
@@ -277,19 +304,20 @@ export default function OrdersPage() {
                     <th className="px-4 py-3 font-semibold">Thu ngân</th>
                     <th className="px-4 py-3 font-semibold text-right">Tổng tiền</th>
                     <th className="px-4 py-3 font-semibold">Trạng thái</th>
+                    <th className="px-4 py-3 font-semibold">HĐĐT</th>
                     <th className="px-4 py-3 font-semibold text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {loading ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                      <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
                         Đang tải đơn hàng...
                       </td>
                     </tr>
                   ) : orders.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
+                      <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
                         Không có đơn hàng nào trong khoảng thời gian này.
                       </td>
                     </tr>
@@ -327,6 +355,34 @@ export default function OrdersPage() {
                             <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
                               Hoàn thành
                             </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          {o.order_type === 'sale' ? (
+                            o.einvoice_status === 'issued' || o.einvoice_status === 'issued_sandbox' ? (
+                              <div>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold">
+                                  <FileCheck2 className="w-3 h-3" />
+                                  #{o.einvoice_number}
+                                  {o.einvoice_status === 'issued_sandbox' ? ' (Test)' : ''}
+                                </span>
+                                {o.einvoice_cqt_code && (
+                                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                                    {o.einvoice_cqt_code}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <button
+                                onClick={() => handleIssueEinvoice(o.id)}
+                                disabled={issuingId === o.id}
+                                className="px-2 py-1 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0070d6] font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                {issuingId === o.id ? 'Đang xuất...' : 'Xuất HĐĐT'}
+                              </button>
+                            )
+                          ) : (
+                            <span className="text-slate-300">—</span>
                           )}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">

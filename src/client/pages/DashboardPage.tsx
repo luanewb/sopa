@@ -51,7 +51,7 @@ const ROADMAP = [
     version: 'v1.0.0',
     title: 'Thuế VAT, Sổ quỹ, Báo cáo TT88 & HĐĐT',
     desc: 'Lãi lỗ thực tế, xuất Excel Thông tư 88, khung API Hóa đơn điện tử & Deploy Cloud miễn phí.',
-    done: false,
+    done: true,
   },
 ];
 
@@ -175,6 +175,100 @@ export default function DashboardPage() {
           );
         })}
       </div>
+
+      {/* Mobile-friendly 7-day chart & Top 5 products */}
+      {summary && (
+        <div className="grid lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Doanh thu 7 ngày gần nhất</h2>
+                <p className="text-xs text-slate-500">
+                  Tháng này: <strong className="text-[#0070d6]">{formatVnd(summary.month_sales)}</strong>
+                  {user?.role === 'admin' && summary.month_net_profit !== undefined && (
+                    <>
+                      {' '}• Lãi ròng:{' '}
+                      <strong
+                        className={
+                          summary.month_net_profit >= 0 ? 'text-emerald-700' : 'text-red-600'
+                        }
+                      >
+                        {formatVnd(summary.month_net_profit)}
+                      </strong>
+                    </>
+                  )}
+                </p>
+              </div>
+              {user?.role === 'admin' && (
+                <Link to="/reports" className="text-xs font-semibold text-[#0088ff] hover:underline">
+                  Xem báo cáo chi tiết →
+                </Link>
+              )}
+            </div>
+            <div className="flex items-end gap-2 h-44 pt-4">
+              {(() => {
+                const maxVal = Math.max(1, ...summary.last_7_days.map((d) => d.sales));
+                return summary.last_7_days.map((d) => {
+                  const pct = d.sales > 0 ? Math.max(6, Math.round((d.sales / maxVal) * 100)) : 2;
+                  return (
+                    <div
+                      key={d.date}
+                      className="flex-1 flex flex-col items-center gap-1 h-full justify-end"
+                      title={`${d.label}: ${formatVnd(d.sales)} (${d.orders} đơn)`}
+                    >
+                      <div className="text-[10px] font-semibold text-slate-600 whitespace-nowrap">
+                        {d.sales >= 1000000
+                          ? `${(d.sales / 1000000).toFixed(1)}tr`
+                          : d.sales >= 1000
+                          ? `${Math.round(d.sales / 1000)}k`
+                          : d.sales > 0
+                          ? d.sales
+                          : ''}
+                      </div>
+                      <div
+                        className={`w-full rounded-t-md transition-all ${
+                          d.sales > 0 ? 'bg-[#0088ff]' : 'bg-slate-100'
+                        }`}
+                        style={{ height: `${pct}%` }}
+                      />
+                      <div className="text-[11px] text-slate-500 font-mono">{d.label}</div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-slate-200 p-5">
+            <h2 className="text-base font-bold text-slate-900 mb-3">Top 5 bán chạy tháng này</h2>
+            {summary.top_products_month.length === 0 ? (
+              <p className="text-xs text-slate-400 py-8 text-center">
+                Chưa có giao dịch bán hàng trong tháng.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {summary.top_products_month.map((p, idx) => (
+                  <div
+                    key={p.product_name}
+                    className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 last:border-0"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 truncate">
+                        <span className="text-slate-400 font-mono mr-1.5">{idx + 1}.</span>
+                        {p.product_name}
+                      </div>
+                      <div className="text-xs text-slate-500">Đã bán: {p.qty_sold}</div>
+                    </div>
+                    <div className="text-sm font-bold text-[#0070d6] shrink-0">
+                      {formatVnd(p.revenue)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Roadmap & Store summary */}
       <div className="grid lg:grid-cols-3 gap-6">

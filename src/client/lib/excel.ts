@@ -1,5 +1,13 @@
 import * as XLSX from 'xlsx';
-import { formatVatLabel, type Customer, type ProductWithUnits, type Supplier } from '../../shared/types';
+import {
+  CASHBOOK_CATEGORIES,
+  formatVatLabel,
+  type Customer,
+  type ProductWithUnits,
+  type Supplier,
+  type Tt88Report,
+  type VatReport,
+} from '../../shared/types';
 
 export type ImportEntityType = 'products' | 'customers' | 'suppliers';
 
@@ -431,4 +439,123 @@ export function exportSuppliersToExcel(suppliers: Supplier[]) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'NhaCungCap');
   XLSX.writeFile(wb, `danh-sach-ncc-sopa-${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+export function exportVatReportToExcel(vat: VatReport) {
+  const wb = XLSX.utils.book_new();
+
+  const outRows = vat.output_by_rate.map((r) => ({
+    'Thuế suất': formatVatLabel(r.vat_rate),
+    'Doanh thu bán ra': Math.round(r.taxable_amount),
+    'Thuế VAT đầu ra': Math.round(r.vat_amount),
+  }));
+  outRows.push({
+    'Thuế suất': 'TỔNG CỘNG',
+    'Doanh thu bán ra': vat.output_by_rate.reduce((s, r) => s + Math.round(r.taxable_amount), 0),
+    'Thuế VAT đầu ra': vat.total_output_vat,
+  });
+
+  const inRows = vat.input_by_rate.map((r) => ({
+    'Thuế suất': formatVatLabel(r.vat_rate),
+    'Giá trị mua vào (chưa VAT)': Math.round(r.taxable_amount),
+    'Thuế VAT đầu vào': Math.round(r.vat_amount),
+  }));
+  inRows.push({
+    'Thuế suất': 'TỔNG CỘNG',
+    'Giá trị mua vào (chưa VAT)': vat.input_by_rate.reduce((s, r) => s + Math.round(r.taxable_amount), 0),
+    'Thuế VAT đầu vào': vat.total_input_vat,
+  });
+
+  const summaryRows = [
+    { 'Chỉ tiêu': 'Từ ngày', 'Giá trị': vat.from },
+    { 'Chỉ tiêu': 'Đến ngày', 'Giá trị': vat.to },
+    { 'Chỉ tiêu': 'Tổng thuế VAT đầu ra', 'Giá trị': vat.total_output_vat },
+    { 'Chỉ tiêu': 'Tổng thuế VAT đầu vào', 'Giá trị': vat.total_input_vat },
+    { 'Chỉ tiêu': 'Thuế VAT còn phải nộp / (khấu trừ)', 'Giá trị': vat.net_vat_payable },
+  ];
+
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'TongHop');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(outRows), 'VAT Dau Ra');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(inRows), 'VAT Dau Vao');
+  XLSX.writeFile(wb, `bang-ke-vat-${vat.from}_${vat.to}.xlsx`);
+}
+
+export function exportTt88Workbook(tt88: Tt88Report, storeName: string) {
+  const wb = XLSX.utils.book_new();
+
+  // S1-HKD: Doanh thu bán hàng
+  const s1Rows = tt88.s1_revenue.map((r, i) => ({
+    STT: i + 1,
+    'Ngày chứng từ': r.tx_date,
+    'Số chứng từ': r.order_code,
+    'Diễn giải': r.description,
+    'Doanh thu (₫)': Math.round(r.revenue),
+    'Thuế GTGT (₫)': Math.round(r.vat_amount),
+    'Ghi chú': r.notes,
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      s1Rows.length > 0 ? s1Rows : [{ Thông_báo: `Không có doanh thu (${storeName}: ${tt88.from} → ${tt88.to})` }]
+    ),
+    'S1-HKD DoanhThu'
+  );
+
+  // S2-HKD: Vật liệu, dụng cụ, sản phẩm, hàng hóa
+  const s2Rows = tt88.s2_inventory.map((r, i) => ({
+    STT: i + 1,
+    'Mã SP': r.sku,
+    'Tên hàng hóa': r.name,
+    ĐVT: r.unit,
+    'Tồn đầu kỳ': r.opening_qty,
+    'Nhập trong kỳ': r.in_qty,
+    'Xuất trong kỳ': r.out_qty,
+    'Tồn cuối kỳ': r.closing_qty,
+    'Đơn giá vốn (₫)': Math.round(r.unit_cost),
+    'Giá trị tồn cuối (₫)': Math.round(r.closing_value),
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(s2Rows.length > 0 ? s2Rows : [{ Thông_báo: 'Chưa có hàng hóa' }]),
+    'S2-HKD TonKho'
+  );
+
+  // S3-HKD: Chi phí sản xuất kinh doanh
+  const s3Rows = tt88.s3_expenses.map((r, i) => ({
+    STT: i + 1,
+    'Ngày chi': r.tx_date,
+    'Số phiếu': r.tx_code,
+    'Loại chi phí': CASHBOOK_CATEGORIES[r.category] ?? r.category,
+    'Diễn giải': r.description,
+    'Số tiền (₫)': Math.round(r.amount),
+    'Hình thức': r.payment_method === 'cash' ? 'Tiền mặt' : r.payment_method === 'transfer' ? 'Chuyển khoản' : 'Thẻ',
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(s3Rows.length > 0 ? s3Rows : [{ Thông_báo: 'Không có chi phí vận hành trong kỳ' }]),
+    'S3-HKD ChiPhi'
+  );
+
+  // S6-HKD: Quỹ tiền mặt
+  const s6Rows: Record<string, string | number>[] = [
+    {
+      'Ngày chứng từ': tt88.from,
+      'Số phiếu': '',
+      'Diễn giải': 'Tồn đầu kỳ tiền mặt',
+      'Thu (₫)': '',
+      'Chi (₫)': '',
+      'Tồn quỹ (₫)': tt88.opening_cash,
+    },
+    ...tt88.s6_cash.map((r) => ({
+      'Ngày chứng từ': r.tx_date,
+      'Số phiếu': r.tx_code,
+      'Diễn giải': r.description,
+      'Thu (₫)': r.income || '',
+      'Chi (₫)': r.expense || '',
+      'Tồn quỹ (₫)': r.balance,
+    })),
+  ];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(s6Rows), 'S6-HKD QuyTienMat');
+
+  XLSX.writeFile(wb, `so-sach-tt88-${tt88.from}_${tt88.to}.xlsx`);
 }

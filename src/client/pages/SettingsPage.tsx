@@ -28,7 +28,8 @@ const VN_BANKS = [
 ];
 
 const EINVOICE_PROVIDERS = [
-  { id: '', name: 'Chưa kết nối' },
+  { id: '', name: 'Chưa kết nối (mặc định dùng thử Sandbox)' },
+  { id: 'sandbox', name: 'Chế độ thử nghiệm (Sandbox — chưa cần NCC)' },
   { id: 'misa', name: 'MISA meInvoice' },
   { id: 'viettel', name: 'Viettel S-Invoice' },
   { id: 'vnpt', name: 'VNPT Invoice' },

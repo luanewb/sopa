@@ -41,8 +41,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/customers', label: 'Khách hàng', icon: Users, roles: ['admin', 'cashier'] },
   { to: '/suppliers', label: 'Nhà cung cấp', icon: Truck, roles: ['admin', 'warehouse'] },
   { to: '/promotions', label: 'Khuyến mãi', icon: Tag, roles: ['admin'] },
-  { to: '/cashbook', label: 'Sổ quỹ & Phí', icon: Wallet, roles: ['admin'], badge: 'GĐ5' },
-  { to: '/reports', label: 'Báo cáo & Thuế', icon: BarChart3, roles: ['admin'], badge: 'GĐ5' },
+  { to: '/cashbook', label: 'Sổ quỹ & Phí', icon: Wallet, roles: ['admin'] },
+  { to: '/reports', label: 'Báo cáo & Thuế', icon: BarChart3, roles: ['admin'] },
   { to: '/users', label: 'Nhân viên', icon: UserCog, roles: ['admin'] },
   { to: '/settings', label: 'Cài đặt', icon: Settings, roles: ['admin'] },
 ];
