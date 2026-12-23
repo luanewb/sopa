@@ -251,13 +251,30 @@ productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
     return c.json({ error: 'Mã vạch không hợp lệ.' }, 400);
   }
 
-  const matchedUnit = await c.env.DB.prepare(
+  let matchedUnit = await c.env.DB.prepare(
     `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
      FROM product_units
      WHERE barcode = ?`
   )
     .bind(code)
     .first<ProductUnit>();
+
+  if (!matchedUnit) {
+    const bySku = await c.env.DB.prepare('SELECT id FROM products WHERE sku = ?')
+      .bind(code)
+      .first<{ id: string }>();
+    if (bySku) {
+      matchedUnit = await c.env.DB.prepare(
+        `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
+         FROM product_units
+         WHERE product_id = ?
+         ORDER BY is_base DESC, conversion_rate ASC
+         LIMIT 1`
+      )
+        .bind(bySku.id)
+        .first<ProductUnit>();
+    }
+  }
 
   if (!matchedUnit) {
     return c.json({ error: 'Không tìm thấy sản phẩm với mã vạch này.' }, 404);
@@ -644,6 +661,13 @@ productsRoutes.delete('/:id', requireAuth, requireRole('admin', 'warehouse'), as
   return c.json({ ok: true, soft_deleted: false, message: 'Đã xóa sản phẩm.' });
 });
 
+const safeNumber = (fallback = 0) =>
+  z.preprocess((val) => {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }, z.number());
+
 const importRowSchema = z.object({
   sku: z.string().trim().optional().default(''),
   name: z.string().trim().optional().default(''),
@@ -651,14 +675,15 @@ const importRowSchema = z.object({
   category_name: z.string().trim().optional().default(''),
   brand: z.string().trim().optional().default(''),
   base_unit: z.string().trim().optional().default('Cái'),
-  cost_price: z.coerce.number().min(0).optional().default(0),
-  sell_price: z.coerce.number().min(0).optional().default(0),
-  initial_stock: z.coerce.number().min(0).optional().default(0),
-  vat_rate: z.coerce.number().optional().default(8),
-  min_stock: z.coerce.number().min(0).optional().default(5),
+  cost_price: safeNumber(0).optional().default(0),
+  sell_price: safeNumber(0).optional().default(0),
+  initial_stock: safeNumber(0).optional().default(0),
+  vat_rate: safeNumber(8).optional().default(8),
+  min_stock: safeNumber(5).optional().default(5),
+  notes: z.string().trim().optional().default(''),
   extra_unit_name: z.string().trim().optional().default(''),
-  extra_conversion_rate: z.coerce.number().optional().default(0),
-  extra_sell_price: z.coerce.number().min(0).optional().default(0),
+  extra_conversion_rate: safeNumber(0).optional().default(0),
+  extra_sell_price: safeNumber(0).optional().default(0),
   extra_barcode: z.string().trim().optional().default(''),
 });
 
@@ -684,23 +709,131 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
   const { mode, rows } = parsed.data;
   const now = new Date().toISOString();
   const batchCode = `IMP-${todayCompact()}`;
+  const IN_CHUNK = 80;
 
-  // Preload categories cache (lowercase name -> id)
-  const { results: catRows } = await c.env.DB.prepare('SELECT id, name FROM categories').all<{
-    id: string;
-    name: string;
-  }>();
-  const catMap = new Map<string, string>();
-  for (const cat of catRows) {
-    catMap.set(cat.name.toLowerCase(), cat.id);
+  // 1. Preload categories cache (lowercase name -> id)
+  const loadCatMap = async () => {
+    const { results } = await c.env.DB.prepare('SELECT id, name FROM categories').all<{
+      id: string;
+      name: string;
+    }>();
+    const map = new Map<string, string>();
+    for (const cat of results) {
+      map.set(cat.name.toLowerCase(), cat.id);
+    }
+    return map;
+  };
+  let catMap = await loadCatMap();
+
+  // Batch-insert any new categories (deduped case-insensitively)
+  const missingCats = new Map<string, string>();
+  for (const r of rows) {
+    const catName = r.category_name.trim();
+    if (!catName) continue;
+    const key = catName.toLowerCase();
+    if (!catMap.has(key) && !missingCats.has(key)) {
+      missingCats.set(key, catName);
+    }
+  }
+  if (missingCats.size > 0) {
+    const catStmts: D1PreparedStatement[] = [];
+    for (const catName of missingCats.values()) {
+      catStmts.push(
+        c.env.DB.prepare(
+          'INSERT OR IGNORE INTO categories (id, name, description, created_at) VALUES (?, ?, ?, ?)'
+        ).bind(crypto.randomUUID(), catName, '', now)
+      );
+    }
+    for (let i = 0; i < catStmts.length; i += IN_CHUNK) {
+      await c.env.DB.batch(catStmts.slice(i, i + IN_CHUNK));
+    }
+    catMap = await loadCatMap();
   }
 
-  // Track next auto SKU counter
-  const maxSkuRow = await c.env.DB.prepare(
-    `SELECT MAX(CAST(SUBSTR(sku, 3) AS INTEGER)) as max_num FROM products WHERE sku GLOB 'SP[0-9]*'`
-  ).first<{ max_num: number | null }>();
-  let nextSkuNum = (maxSkuRow?.max_num ?? 0) + 1;
+  // 2. Collect distinct SKUs and barcodes for bulk lookup
+  const skuSet = new Set<string>();
+  const barcodeSet = new Set<string>();
+  let needsAutoSku = false;
+  for (const r of rows) {
+    const sku = r.sku.slice(0, 50);
+    if (sku) skuSet.add(sku);
+    else needsAutoSku = true;
+    const bc = normalizeNullable(r.barcode);
+    const ebc = normalizeNullable(r.extra_barcode);
+    if (bc) barcodeSet.add(bc);
+    if (ebc) barcodeSet.add(ebc);
+  }
 
+  const skuToProductId = new Map<string, string>();
+  const skuList = [...skuSet];
+  for (let i = 0; i < skuList.length; i += IN_CHUNK) {
+    const chunk = skuList.slice(i, i + IN_CHUNK);
+    const placeholders = chunk.map(() => '?').join(',');
+    const { results } = await c.env.DB.prepare(
+      `SELECT id, sku FROM products WHERE sku IN (${placeholders})`
+    )
+      .bind(...chunk)
+      .all<{ id: string; sku: string }>();
+    for (const row of results) {
+      skuToProductId.set(row.sku, row.id);
+    }
+  }
+
+  const barcodeToProductId = new Map<string, string>();
+  const barcodeList = [...barcodeSet];
+  for (let i = 0; i < barcodeList.length; i += IN_CHUNK) {
+    const chunk = barcodeList.slice(i, i + IN_CHUNK);
+    const placeholders = chunk.map(() => '?').join(',');
+    const { results } = await c.env.DB.prepare(
+      `SELECT product_id, barcode FROM product_units WHERE barcode IN (${placeholders})`
+    )
+      .bind(...chunk)
+      .all<{ product_id: string; barcode: string }>();
+    for (const row of results) {
+      if (row.barcode) barcodeToProductId.set(row.barcode, row.product_id);
+    }
+  }
+
+  // Preload existing units for matched products that have extra_unit_name
+  const extraLookupIds = new Set<string>();
+  for (const r of rows) {
+    if (!r.extra_unit_name || r.extra_conversion_rate <= 1) continue;
+    const sku = r.sku.slice(0, 50);
+    const bc = normalizeNullable(r.barcode);
+    const matchedId = (sku ? skuToProductId.get(sku) : undefined) ?? (bc ? barcodeToProductId.get(bc) : undefined);
+    if (matchedId) extraLookupIds.add(matchedId);
+  }
+  const existingUnitsByProduct = new Map<string, string>();
+  const extraIdList = [...extraLookupIds];
+  for (let i = 0; i < extraIdList.length; i += IN_CHUNK) {
+    const chunk = extraIdList.slice(i, i + IN_CHUNK);
+    const placeholders = chunk.map(() => '?').join(',');
+    const { results } = await c.env.DB.prepare(
+      `SELECT id, product_id, unit_name FROM product_units WHERE product_id IN (${placeholders})`
+    )
+      .bind(...chunk)
+      .all<{ id: string; product_id: string; unit_name: string }>();
+    for (const u of results) {
+      existingUnitsByProduct.set(`${u.product_id}::${u.unit_name.toLowerCase()}`, u.id);
+    }
+  }
+
+  // Only query max SKU counter if at least one row omits SKU
+  let nextSkuNum = 1;
+  if (needsAutoSku) {
+    const maxSkuRow = await c.env.DB.prepare(
+      `SELECT MAX(CAST(SUBSTR(sku, 3) AS INTEGER)) as max_num FROM products WHERE sku GLOB 'SP[0-9]*'`
+    ).first<{ max_num: number | null }>();
+    nextSkuNum = (maxSkuRow?.max_num ?? 0) + 1;
+  }
+
+  // 3. Plan SQL statements in memory (updating maps as we go to avoid in-chunk collisions)
+  interface PlannedOp {
+    rowNum: number;
+    kind: 'create' | 'update';
+    stmts: D1PreparedStatement[];
+  }
+  const ops: PlannedOp[] = [];
   let created = 0;
   let updated = 0;
   let skipped = 0;
@@ -710,52 +843,36 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
     const r = rows[i];
     const rowNum = i + 1;
     try {
-      if (!r.name) {
+      const name = r.name.slice(0, 200);
+      if (!name) {
         errors.push({ row: rowNum, message: 'Thiếu tên sản phẩm' });
         continue;
       }
 
-      // Resolve category
-      let categoryId: string | null = null;
-      if (r.category_name) {
-        const key = r.category_name.toLowerCase();
-        const cached = catMap.get(key);
-        if (cached) {
-          categoryId = cached;
-        } else {
-          const newCatId = crypto.randomUUID();
-          await c.env.DB.prepare(
-            'INSERT INTO categories (id, name, description, created_at) VALUES (?, ?, ?, ?)'
-          )
-            .bind(newCatId, r.category_name, '', now)
-            .run();
-          catMap.set(key, newCatId);
-          categoryId = newCatId;
-        }
-      }
-
+      const skuInput = r.sku.slice(0, 50);
+      const brand = r.brand.slice(0, 80);
+      const notes = r.notes.slice(0, 500);
+      const categoryId = r.category_name
+        ? catMap.get(r.category_name.trim().toLowerCase()) ?? null
+        : null;
       const cleanBarcode = normalizeNullable(r.barcode);
       const cleanExtraBarcode = normalizeNullable(r.extra_barcode);
       const vatRate = normalizeVatRate(r.vat_rate);
-      const costPrice = Math.round(r.cost_price);
-      const sellPrice = Math.round(r.sell_price);
-      const baseUnitName = r.base_unit || 'Cái';
+      const costPrice = Math.max(0, Math.round(r.cost_price));
+      const sellPrice = Math.max(0, Math.round(r.sell_price));
+      const minStock = Math.max(0, r.min_stock);
+      const initialStock = Number(r.initial_stock.toFixed(4));
+      const baseUnitName = (r.base_unit || 'Cái').slice(0, 40);
+      const extraUnitName = r.extra_unit_name.slice(0, 40);
+      const extraRate = r.extra_conversion_rate;
+      const extraSellPrice = Math.max(0, Math.round(r.extra_sell_price));
 
-      // Match existing product by SKU or barcode
       let existingId: string | null = null;
-      if (r.sku) {
-        const bySku = await c.env.DB.prepare('SELECT id FROM products WHERE sku = ?')
-          .bind(r.sku)
-          .first<{ id: string }>();
-        if (bySku) existingId = bySku.id;
+      if (skuInput) {
+        existingId = skuToProductId.get(skuInput) ?? null;
       }
       if (!existingId && cleanBarcode) {
-        const byBc = await c.env.DB.prepare(
-          'SELECT product_id FROM product_units WHERE barcode = ?'
-        )
-          .bind(cleanBarcode)
-          .first<{ product_id: string }>();
-        if (byBc) existingId = byBc.product_id;
+        existingId = barcodeToProductId.get(cleanBarcode) ?? null;
       }
 
       if (existingId) {
@@ -769,32 +886,32 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
             `UPDATE products
              SET name = ?, category_id = COALESCE(?, category_id),
                  brand = CASE WHEN ? != '' THEN ? ELSE brand END,
+                 notes = CASE WHEN ? != '' THEN ? ELSE notes END,
                  base_unit = ?, cost_price = ?, vat_rate = ?, min_stock = ?, updated_at = ?
              WHERE id = ?`
           ).bind(
-            r.name,
+            name,
             categoryId,
-            r.brand,
-            r.brand,
+            brand,
+            brand,
+            notes,
+            notes,
             baseUnitName,
             costPrice,
             vatRate,
-            r.min_stock,
+            minStock,
             now,
             existingId
           ),
         ];
 
-        // Check barcode conflict before updating base unit
         let safeBaseBc: string | null = cleanBarcode;
         if (safeBaseBc) {
-          const conflict = await c.env.DB.prepare(
-            'SELECT id FROM product_units WHERE barcode = ? AND product_id != ?'
-          )
-            .bind(safeBaseBc, existingId)
-            .first<{ id: string }>();
-          if (conflict) {
+          const owner = barcodeToProductId.get(safeBaseBc);
+          if (owner && owner !== existingId) {
             safeBaseBc = null;
+          } else {
+            barcodeToProductId.set(safeBaseBc, existingId);
           }
         }
 
@@ -806,87 +923,63 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
           ).bind(baseUnitName, sellPrice, safeBaseBc, existingId)
         );
 
-        // Optional extra conversion unit
-        if (r.extra_unit_name && r.extra_conversion_rate > 1) {
+        if (extraUnitName && extraRate > 1) {
           let safeExtraBc: string | null = cleanExtraBarcode;
           if (safeExtraBc) {
-            const conflict = await c.env.DB.prepare(
-              'SELECT id FROM product_units WHERE barcode = ? AND product_id != ?'
-            )
-              .bind(safeExtraBc, existingId)
-              .first<{ id: string }>();
-            if (conflict) safeExtraBc = null;
+            const owner = barcodeToProductId.get(safeExtraBc);
+            if ((owner && owner !== existingId) || safeExtraBc === safeBaseBc) {
+              safeExtraBc = null;
+            } else {
+              barcodeToProductId.set(safeExtraBc, existingId);
+            }
           }
-          const existUnit = await c.env.DB.prepare(
-            'SELECT id FROM product_units WHERE product_id = ? AND LOWER(unit_name) = LOWER(?)'
-          )
-            .bind(existingId, r.extra_unit_name)
-            .first<{ id: string }>();
-          if (existUnit) {
+          const unitKey = `${existingId}::${extraUnitName.toLowerCase()}`;
+          const existUnitId = existingUnitsByProduct.get(unitKey);
+          if (existUnitId) {
             stmts.push(
               c.env.DB.prepare(
                 `UPDATE product_units
                  SET conversion_rate = ?, sell_price = ?, barcode = COALESCE(?, barcode)
                  WHERE id = ?`
-              ).bind(
-                r.extra_conversion_rate,
-                Math.round(r.extra_sell_price),
-                safeExtraBc,
-                existUnit.id
-              )
+              ).bind(extraRate, extraSellPrice, safeExtraBc, existUnitId)
             );
           } else {
+            const newUnitId = crypto.randomUUID();
             stmts.push(
               c.env.DB.prepare(
                 `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
                  VALUES (?, ?, ?, ?, ?, ?, 0)`
-              ).bind(
-                crypto.randomUUID(),
-                existingId,
-                r.extra_unit_name,
-                r.extra_conversion_rate,
-                safeExtraBc,
-                Math.round(r.extra_sell_price)
-              )
+              ).bind(newUnitId, existingId, extraUnitName, extraRate, safeExtraBc, extraSellPrice)
             );
+            existingUnitsByProduct.set(unitKey, newUnitId);
           }
         }
 
-        await c.env.DB.batch(stmts);
-        updated++;
+        ops.push({ rowNum, kind: 'update', stmts });
       } else {
-        // Create new product
-        let sku = r.sku;
-        if (!sku) {
-          sku = `SP${String(nextSkuNum++).padStart(4, '0')}`;
-        }
+        const sku = skuInput || `SP${String(nextSkuNum++).padStart(4, '0')}`;
         const newId = crypto.randomUUID();
 
-        // Check barcode conflict
         let safeBaseBc: string | null = cleanBarcode;
-        if (safeBaseBc) {
-          const conflict = await c.env.DB.prepare(
-            'SELECT id FROM product_units WHERE barcode = ?'
-          )
-            .bind(safeBaseBc)
-            .first<{ id: string }>();
-          if (conflict) safeBaseBc = null;
+        if (safeBaseBc && barcodeToProductId.has(safeBaseBc)) {
+          safeBaseBc = null;
         }
 
         const stmts: D1PreparedStatement[] = [
           c.env.DB.prepare(
             `INSERT INTO products (id, sku, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, '', ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`
           ).bind(
             newId,
             sku,
-            r.name,
+            name,
             categoryId,
-            r.brand,
+            brand,
             baseUnitName,
             costPrice,
             vatRate,
-            r.min_stock,
+            minStock,
+            notes,
             now,
             now
           ),
@@ -896,38 +989,32 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
           ).bind(crypto.randomUUID(), newId, baseUnitName, safeBaseBc, sellPrice),
         ];
 
-        if (r.extra_unit_name && r.extra_conversion_rate > 1) {
+        skuToProductId.set(sku, newId);
+        if (safeBaseBc) barcodeToProductId.set(safeBaseBc, newId);
+
+        if (extraUnitName && extraRate > 1) {
           let safeExtraBc: string | null = cleanExtraBarcode;
-          if (safeExtraBc) {
-            const conflict = await c.env.DB.prepare(
-              'SELECT id FROM product_units WHERE barcode = ?'
-            )
-              .bind(safeExtraBc)
-              .first<{ id: string }>();
-            if (conflict || safeExtraBc === safeBaseBc) safeExtraBc = null;
+          if (safeExtraBc && (barcodeToProductId.has(safeExtraBc) || safeExtraBc === safeBaseBc)) {
+            safeExtraBc = null;
           }
+          const newUnitId = crypto.randomUUID();
           stmts.push(
             c.env.DB.prepare(
               `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
                VALUES (?, ?, ?, ?, ?, ?, 0)`
-            ).bind(
-              crypto.randomUUID(),
-              newId,
-              r.extra_unit_name,
-              r.extra_conversion_rate,
-              safeExtraBc,
-              Math.round(r.extra_sell_price)
-            )
+            ).bind(newUnitId, newId, extraUnitName, extraRate, safeExtraBc, extraSellPrice)
           );
+          if (safeExtraBc) barcodeToProductId.set(safeExtraBc, newId);
+          existingUnitsByProduct.set(`${newId}::${extraUnitName.toLowerCase()}`, newUnitId);
         }
 
-        if (r.initial_stock > 0) {
+        if (initialStock !== 0) {
           const batchId = crypto.randomUUID();
           stmts.push(
             c.env.DB.prepare(
               `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
                VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
-            ).bind(batchId, newId, batchCode, r.initial_stock, costPrice, now, now),
+            ).bind(batchId, newId, batchCode, initialStock, costPrice, now, now),
             c.env.DB.prepare(
               `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
                VALUES (?, ?, ?, 'adjust', ?, ?, ?, 'Import từ Excel', ?, ?)`
@@ -935,7 +1022,7 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
               crypto.randomUUID(),
               newId,
               batchId,
-              r.initial_stock,
+              initialStock,
               costPrice,
               batchCode,
               user.id,
@@ -944,8 +1031,7 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
           );
         }
 
-        await c.env.DB.batch(stmts);
-        created++;
+        ops.push({ rowNum, kind: 'create', stmts });
       }
     } catch (err) {
       errors.push({
@@ -954,6 +1040,48 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
       });
     }
   }
+
+  // 4. Execute in sub-batches (~80 SQL statements per DB.batch call), with per-op fallback on error
+  const MAX_STMTS_PER_BATCH = 80;
+  let batchOps: PlannedOp[] = [];
+  let stmtCount = 0;
+
+  const flushBatch = async () => {
+    if (batchOps.length === 0) return;
+    const toRun = batchOps;
+    batchOps = [];
+    stmtCount = 0;
+    const flatStmts = toRun.flatMap((op) => op.stmts);
+    try {
+      await c.env.DB.batch(flatStmts);
+      for (const op of toRun) {
+        if (op.kind === 'create') created++;
+        else updated++;
+      }
+    } catch {
+      for (const op of toRun) {
+        try {
+          await c.env.DB.batch(op.stmts);
+          if (op.kind === 'create') created++;
+          else updated++;
+        } catch (err) {
+          errors.push({
+            row: op.rowNum,
+            message: err instanceof Error ? err.message : 'Lỗi ghi dữ liệu',
+          });
+        }
+      }
+    }
+  };
+
+  for (const op of ops) {
+    if (batchOps.length > 0 && stmtCount + op.stmts.length > MAX_STMTS_PER_BATCH) {
+      await flushBatch();
+    }
+    batchOps.push(op);
+    stmtCount += op.stmts.length;
+  }
+  await flushBatch();
 
   return c.json({ created, updated, skipped, errors });
 });

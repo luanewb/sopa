@@ -272,6 +272,13 @@ suppliersRoutes.post('/:id/pay', async (c) => {
   });
 });
 
+const safeNumber = (fallback = 0) =>
+  z.preprocess((val) => {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }, z.number());
+
 const importSupplierRowSchema = z.object({
   code: z.string().trim().optional().default(''),
   name: z.string().trim().optional().default(''),
@@ -279,7 +286,7 @@ const importSupplierRowSchema = z.object({
   email: z.string().trim().optional().default(''),
   address: z.string().trim().optional().default(''),
   tax_code: z.string().trim().optional().default(''),
-  debt: z.coerce.number().int().optional().default(0),
+  debt: safeNumber(0).transform((v) => Math.round(v)).optional().default(0),
   notes: z.string().trim().optional().default(''),
 });
 

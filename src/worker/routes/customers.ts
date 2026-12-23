@@ -203,14 +203,21 @@ customersRoutes.delete('/:id', requireAuth, requireRole('admin'), async (c) => {
   return c.json({ ok: true, message: 'Đã xóa khách hàng.' });
 });
 
+const safeNumber = (fallback = 0) =>
+  z.preprocess((val) => {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }, z.number());
+
 const importCustomerRowSchema = z.object({
   code: z.string().trim().optional().default(''),
   name: z.string().trim().optional().default(''),
   phone: z.string().trim().optional().default(''),
   address: z.string().trim().optional().default(''),
   tax_code: z.string().trim().optional().default(''),
-  points: z.coerce.number().int().min(0).optional().default(0),
-  debt: z.coerce.number().int().optional().default(0),
+  points: safeNumber(0).transform((v) => Math.max(0, Math.round(v))).optional().default(0),
+  debt: safeNumber(0).transform((v) => Math.round(v)).optional().default(0),
   notes: z.string().trim().optional().default(''),
 });
 

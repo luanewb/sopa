@@ -29,7 +29,7 @@ export const IMPORT_FIELDS: Record<ImportEntityType, FieldDefinition[]> = {
     {
       key: 'sku',
       label: 'Mã SKU / Mã hàng',
-      aliases: ['ma sku', 'sku', 'ma hang', 'ma san pham', 'ma sp', 'code'],
+      aliases: ['ma sku', 'sku', 'ma hang hoa', 'ma hang', 'ma san pham', 'ma sp', 'code'],
     },
     {
       key: 'barcode',
@@ -44,7 +44,7 @@ export const IMPORT_FIELDS: Record<ImportEntityType, FieldDefinition[]> = {
     {
       key: 'brand',
       label: 'Thương hiệu / Nhãn hiệu',
-      aliases: ['nhan hieu', 'thuong hieu', 'hang san xuat', 'brand'],
+      aliases: ['nhan hieu', 'thuong hieu', 'nha san xuat', 'hang san xuat', 'brand'],
     },
     {
       key: 'base_unit',
@@ -64,7 +64,7 @@ export const IMPORT_FIELDS: Record<ImportEntityType, FieldDefinition[]> = {
     {
       key: 'initial_stock',
       label: 'Tồn kho ban đầu',
-      aliases: ['ton kho', 'ton dau', 'co the ban', 'so luong ton', 'ton', 'stock'],
+      aliases: ['ton kho', 'ton dau', 'co the ban', 'so luong ton', 'so luong', 'ton', 'stock'],
     },
     {
       key: 'vat_rate',
@@ -74,7 +74,12 @@ export const IMPORT_FIELDS: Record<ImportEntityType, FieldDefinition[]> = {
     {
       key: 'min_stock',
       label: 'Tồn tối thiểu',
-      aliases: ['ton toi thieu', 'dinh muc ton', 'min stock', 'canh bao ton'],
+      aliases: ['ton kho toi thieu', 'ton toi thieu', 'dinh muc ton', 'min stock', 'canh bao ton'],
+    },
+    {
+      key: 'notes',
+      label: 'Mô tả / Ghi chú',
+      aliases: ['mo ta', 'ghi chu', 'note', 'notes', 'description'],
     },
     {
       key: 'extra_unit_name',
@@ -201,24 +206,43 @@ export function autoMapColumns(
 ): Record<string, string> {
   const mapping: Record<string, string> = {};
   const normalizedHeaders = headers.map((h) => ({ raw: h, norm: normalizeHeader(h) }));
+  const usedHeaders = new Set<string>();
+  const fields = IMPORT_FIELDS[entityType];
 
-  for (const field of IMPORT_FIELDS[entityType]) {
-    // 1. Exact match first
-    const exact = normalizedHeaders.find((h) => field.aliases.includes(h.norm));
+  for (const field of fields) {
+    mapping[field.key] = '';
+  }
+
+  // Pass 1: exact match across all fields
+  for (const field of fields) {
+    const exact = normalizedHeaders.find(
+      (h) => !usedHeaders.has(h.raw) && field.aliases.includes(h.norm)
+    );
     if (exact) {
       mapping[field.key] = exact.raw;
-      continue;
-    }
-    // 2. Partial contains match
-    const partial = normalizedHeaders.find((h) =>
-      field.aliases.some((alias) => h.norm.includes(alias) || alias.includes(h.norm))
-    );
-    if (partial) {
-      mapping[field.key] = partial.raw;
-    } else {
-      mapping[field.key] = '';
+      usedHeaders.add(exact.raw);
     }
   }
+
+  // Pass 2: safe partial match (header contains alias only, never reverse)
+  for (const field of fields) {
+    if (mapping[field.key]) continue;
+    const partial = normalizedHeaders.find((h) => {
+      if (usedHeaders.has(h.raw)) return false;
+      if (
+        field.key === 'initial_stock' &&
+        (h.norm.includes('toi da') || h.norm.includes('toi thieu'))
+      ) {
+        return false;
+      }
+      return field.aliases.some((alias) => alias.length >= 4 && h.norm.includes(alias));
+    });
+    if (partial) {
+      mapping[field.key] = partial.raw;
+      usedHeaders.add(partial.raw);
+    }
+  }
+
   return mapping;
 }
 

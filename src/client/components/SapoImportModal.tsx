@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   X,
   Upload,
@@ -42,6 +42,8 @@ export default function SapoImportModal({
   const fileRef = useRef<HTMLInputElement>(null);
   const [entity, setEntity] = useState<ImportEntityType>(defaultEntity);
   const [mode, setMode] = useState<'upsert' | 'skip_existing'>('upsert');
+  const [useSkuAsBarcode, setUseSkuAsBarcode] = useState(true);
+  const [clampNegativeStock, setClampNegativeStock] = useState(false);
   const [fileName, setFileName] = useState('');
   const [headers, setHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<Record<string, unknown>[]>([]);
@@ -50,7 +52,18 @@ export default function SapoImportModal({
   const [error, setError] = useState('');
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState({ current: 0, total: 0 });
+  const [liveStats, setLiveStats] = useState({ created: 0, updated: 0, skipped: 0, errors: 0 });
   const [result, setResult] = useState<ImportResult | null>(null);
+
+  const negativeStockCount = useMemo(() => {
+    if (entity !== 'products' || !mapping.initial_stock) return 0;
+    const col = mapping.initial_stock;
+    let count = 0;
+    for (const row of rawRows) {
+      if (parseNumber(row[col], 0) < 0) count++;
+    }
+    return count;
+  }, [entity, mapping.initial_stock, rawRows]);
 
   async function handleFileChange(file: File | undefined) {
     if (!file) return;
@@ -81,16 +94,19 @@ export default function SapoImportModal({
       for (const f of fields) {
         const col = mapping[f.key];
         const raw = col ? row[col] : '';
-        if (
+        if (f.key === 'initial_stock') {
+          const n = parseNumber(raw, 0);
+          out[f.key] = clampNegativeStock && n < 0 ? 0 : n;
+        } else if (
           f.key === 'cost_price' ||
           f.key === 'sell_price' ||
-          f.key === 'initial_stock' ||
           f.key === 'min_stock' ||
           f.key === 'extra_conversion_rate' ||
           f.key === 'extra_sell_price' ||
-          f.key === 'points' ||
-          f.key === 'debt'
+          f.key === 'points'
         ) {
+          out[f.key] = Math.max(0, parseNumber(raw, 0));
+        } else if (f.key === 'debt') {
           out[f.key] = parseNumber(raw, 0);
         } else if (f.key === 'vat_rate') {
           out[f.key] = parseVatRate(raw);
@@ -98,8 +114,33 @@ export default function SapoImportModal({
           out[f.key] = String(raw ?? '').trim();
         }
       }
+      if (entity === 'products' && useSkuAsBarcode && !out.barcode && out.sku) {
+        out.barcode = out.sku;
+      }
       return out;
     });
+  }
+
+  async function postChunkWithRetry(
+    url: string,
+    body: string,
+    maxRetries = 2
+  ): Promise<ImportResult> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await apiFetch<ImportResult>(url, { method: 'POST', body });
+      } catch (err) {
+        lastErr = err;
+        const isClientError =
+          err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
+        if (isClientError || attempt === maxRetries) {
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   }
 
   async function handleRunImport() {
@@ -112,31 +153,55 @@ export default function SapoImportModal({
     setError('');
     setImporting(true);
     const allRows = transformRows();
-    const chunkSize = 200;
+    const chunkSize = 100;
     const total = allRows.length;
     setProgress({ current: 0, total });
+    setLiveStats({ created: 0, updated: 0, skipped: 0, errors: 0 });
 
     const agg: ImportResult = { created: 0, updated: 0, skipped: 0, errors: [] };
+    let processedCount = 0;
     try {
       for (let i = 0; i < total; i += chunkSize) {
         const chunk = allRows.slice(i, i + chunkSize);
-        const res = await apiFetch<ImportResult>(`/api/${entity}/import`, {
-          method: 'POST',
-          body: JSON.stringify({ mode, rows: chunk }),
-        });
+        const res = await postChunkWithRetry(
+          `/api/${entity}/import`,
+          JSON.stringify({ mode, rows: chunk })
+        );
         agg.created += res.created;
         agg.updated += res.updated;
         agg.skipped += res.skipped;
         for (const e of res.errors) {
           agg.errors.push({ row: e.row + i, message: e.message });
         }
-        setProgress({ current: Math.min(i + chunkSize, total), total });
+        processedCount = Math.min(i + chunkSize, total);
+        setProgress({ current: processedCount, total });
+        setLiveStats({
+          created: agg.created,
+          updated: agg.updated,
+          skipped: agg.skipped,
+          errors: agg.errors.length,
+        });
       }
       setResult(agg);
       setStep('done');
       onImported();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Import thất bại. Vui lòng kiểm tra dữ liệu.');
+      if (agg.created + agg.updated > 0) {
+        onImported();
+      }
+      const rangeStart = processedCount + 1;
+      const rangeEnd = Math.min(processedCount + chunkSize, total);
+      const detail =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+          ? err.message
+          : 'Lỗi kết nối máy chủ.';
+      setError(
+        processedCount > 0
+          ? `Import tạm dừng ở dòng ${rangeStart}–${rangeEnd}: ${detail} (Đã xử lý trước đó: Tạo mới ${agg.created}, Cập nhật ${agg.updated}, Bỏ qua ${agg.skipped}, Lỗi ${agg.errors.length}. Bạn có thể bấm import lại và chọn "Bỏ qua dòng đã có" hoặc "Cập nhật thông tin mới" để tiếp tục.)`
+          : detail
+      );
     } finally {
       setImporting(false);
     }
@@ -154,9 +219,9 @@ export default function SapoImportModal({
               <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-lg font-bold text-slate-900">Import dữ liệu từ Excel / Sapo</h3>
+              <h3 className="text-lg font-bold text-slate-900">Import dữ liệu từ Excel (Sapo / Suno)</h3>
               <p className="text-xs text-slate-500">
-                Hỗ trợ file .xlsx, .xls, .csv xuất trực tiếp từ Sapo POS
+                Hỗ trợ file .xlsx, .xls, .csv xuất trực tiếp từ Sapo POS, Suno.vn
               </p>
             </div>
           </div>
@@ -228,7 +293,7 @@ export default function SapoImportModal({
                 Bấm để chọn file Excel hoặc kéo thả vào đây
               </p>
               <p className="text-xs text-slate-500 mt-1">
-                Hỗ trợ file xuất từ Sapo (.xlsx, .xls, .csv). Hệ thống sẽ tự động nhận diện tên cột!
+                Hỗ trợ file xuất từ Sapo, Suno.vn (.xlsx, .xls, .csv). Hệ thống sẽ tự động nhận diện tên cột!
               </p>
             </div>
           )}
@@ -274,6 +339,48 @@ export default function SapoImportModal({
                   <span>Bỏ qua dòng đã có</span>
                 </label>
               </div>
+
+              {entity === 'products' && (
+                <div className="grid sm:grid-cols-2 gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useSkuAsBarcode}
+                      onChange={(e) => setUseSkuAsBarcode(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-[#0088ff]"
+                    />
+                    <span>
+                      <strong className="text-slate-800">Dùng Mã hàng (SKU) làm Mã vạch</strong>{' '}
+                      khi không có cột Mã vạch riêng
+                      <span className="block text-slate-500 mt-0.5">
+                        Khuyên bật cho file xuất từ Suno.vn để quét mã trực tiếp trên POS.
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={clampNegativeStock}
+                      onChange={(e) => setClampNegativeStock(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-[#0088ff]"
+                    />
+                    <span>
+                      <strong className="text-slate-800">Quy tồn kho âm (&lt; 0) về 0 khi import</strong>
+                      {negativeStockCount > 0 && (
+                        <span className="block text-amber-700 font-medium mt-0.5">
+                          Phát hiện {negativeStockCount.toLocaleString('vi-VN')} dòng có tồn kho âm
+                        </span>
+                      )}
+                      {negativeStockCount === 0 && (
+                        <span className="block text-slate-500 mt-0.5">
+                          Tắt để giữ đúng số tồn thực tế từ file Excel.
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                </div>
+              )}
 
               <div>
                 <h4 className="text-sm font-bold text-slate-900 mb-2">
@@ -349,9 +456,17 @@ export default function SapoImportModal({
               {importing && (
                 <div className="space-y-1.5">
                   <div className="flex justify-between text-xs text-slate-600">
-                    <span>Đang import dữ liệu...</span>
                     <span>
-                      {progress.current}/{progress.total}
+                      Đang import dữ liệu...{' '}
+                      <strong>
+                        {progress.total > 0
+                          ? Math.round((progress.current / progress.total) * 100)
+                          : 0}
+                        %
+                      </strong>
+                    </span>
+                    <span>
+                      {progress.current.toLocaleString('vi-VN')}/{progress.total.toLocaleString('vi-VN')}
                     </span>
                   </div>
                   <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
@@ -361,6 +476,12 @@ export default function SapoImportModal({
                         width: `${progress.total > 0 ? (progress.current / progress.total) * 100 : 0}%`,
                       }}
                     />
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-500">
+                    <span>Tạo mới: <strong className="text-emerald-700">{liveStats.created}</strong></span>
+                    <span>Cập nhật: <strong className="text-blue-700">{liveStats.updated}</strong></span>
+                    <span>Bỏ qua: <strong className="text-slate-700">{liveStats.skipped}</strong></span>
+                    <span>Lỗi: <strong className="text-red-600">{liveStats.errors}</strong></span>
                   </div>
                 </div>
               )}
