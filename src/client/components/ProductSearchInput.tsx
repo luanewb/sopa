@@ -119,6 +119,13 @@ export default function ProductSearchInput({
     const instantMatches = filterLocalCatalog(localCatalog, trimmed);
     setResults(instantMatches);
     setActiveIndex(0);
+
+    if (trimmed.length < 2) {
+      abortRef.current?.abort();
+      setLoading(false);
+      return;
+    }
+
     setLoading(true);
 
     const currentReqId = ++reqIdRef.current;
@@ -128,7 +135,7 @@ export default function ProductSearchInput({
       abortRef.current = controller;
       try {
         const res = await apiFetch<{ products: ProductWithUnits[] }>(
-          `/api/products?status=active&q=${encodeURIComponent(trimmed)}&limit=20`,
+          `/api/products?status=active&q=${encodeURIComponent(trimmed)}&limit=20&skip_count=1`,
           { signal: controller.signal }
         );
         if (currentReqId === reqIdRef.current) {
@@ -142,7 +149,7 @@ export default function ProductSearchInput({
           setLoading(false);
         }
       }
-    }, 180);
+    }, 280);
 
     return () => {
       clearTimeout(timer);
@@ -218,7 +225,7 @@ export default function ProductSearchInput({
     setLoading(true);
     try {
       const res = await apiFetch<{ products: ProductWithUnits[] }>(
-        `/api/products?status=active&q=${encodeURIComponent(q)}&limit=20`
+        `/api/products?status=active&q=${encodeURIComponent(q)}&limit=20&skip_count=1`
       );
       if (currentReqId !== reqIdRef.current) return;
       setLoading(false);

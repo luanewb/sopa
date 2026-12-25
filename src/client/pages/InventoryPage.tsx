@@ -131,7 +131,7 @@ export default function InventoryPage() {
   const loadCatalog = useCallback(async () => {
     try {
       const [pRes, sRes] = await Promise.all([
-        apiFetch<{ products: ProductWithUnits[] }>('/api/products?status=active&limit=300'),
+        apiFetch<{ products: ProductWithUnits[] }>('/api/products?status=active&limit=24&skip_count=1'),
         apiFetch<{ suppliers: Supplier[] }>('/api/suppliers'),
       ]);
       setProducts(pRes.products);

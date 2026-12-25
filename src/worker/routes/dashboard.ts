@@ -26,8 +26,7 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
   const sevenStartIso = getVietnamDayRangeUtc(sevenStartKey).startIso;
 
   const [
-    prodRow,
-    lowStockRow,
+    statsRow,
     expiringRow,
     catRow,
     custRow,
@@ -37,17 +36,14 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
     dailyRows,
     topRows,
   ] = await Promise.all([
-    c.env.DB.prepare('SELECT COUNT(*) as c FROM products WHERE is_active = 1').first<{ c: number }>(),
     c.env.DB.prepare(
-      `SELECT COUNT(*) as c FROM products p
-       WHERE p.is_active = 1
-         AND COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) <= p.min_stock`
-    ).first<{ c: number }>(),
+      'SELECT active_products_count, low_stock_products_count FROM store_stats WHERE id = 1'
+    ).first<{ active_products_count: number; low_stock_products_count: number }>(),
     c.env.DB.prepare(
       `SELECT COUNT(*) as c FROM inventory_batches
-       WHERE quantity > 0 AND expiry_date IS NOT NULL AND SUBSTR(expiry_date, 1, 10) <= ?`
+       WHERE quantity > 0 AND expiry_date IS NOT NULL AND expiry_date <= ?`
     )
-      .bind(plus30Key)
+      .bind(`${plus30Key}T23:59:59`)
       .first<{ c: number }>(),
     c.env.DB.prepare('SELECT COUNT(*) as c FROM categories').first<{ c: number }>(),
     c.env.DB.prepare('SELECT COUNT(*) as c FROM customers').first<{ c: number }>(),
@@ -157,8 +153,8 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
   }
 
   const summary: DashboardSummary = {
-    total_products: prodRow?.c ?? 0,
-    low_stock_products: lowStockRow?.c ?? 0,
+    total_products: statsRow?.active_products_count ?? 0,
+    low_stock_products: statsRow?.low_stock_products_count ?? 0,
     expiring_batches_count: expiringRow?.c ?? 0,
     total_categories: catRow?.c ?? 0,
     total_customers: custRow?.c ?? 0,

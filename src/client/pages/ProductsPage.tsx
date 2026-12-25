@@ -23,10 +23,13 @@ import ProductFormModal from '../components/ProductFormModal';
 import SapoImportModal from '../components/SapoImportModal';
 import BarcodePrintModal from '../components/BarcodePrintModal';
 
+const PAGE_SIZE = 50;
+
 export default function ProductsPage() {
   const [products, setProducts] = useState<ProductWithUnits[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -58,7 +61,8 @@ export default function ProductsPage() {
       if (categoryId) params.set('category_id', categoryId);
       params.set('status', status);
       if (lowStockOnly) params.set('low_stock', '1');
-      params.set('limit', '200');
+      params.set('limit', String(PAGE_SIZE));
+      params.set('page', String(page));
 
       const res = await apiFetch<{ products: ProductWithUnits[]; total: number }>(
         `/api/products?${params.toString()}`
@@ -70,16 +74,20 @@ export default function ProductsPage() {
     } finally {
       setLoading(false);
     }
-  }, [query, categoryId, status, lowStockOnly]);
+  }, [query, categoryId, status, lowStockOnly, page]);
 
   useEffect(() => {
     void loadCategories();
   }, [loadCategories]);
 
   useEffect(() => {
+    setPage(1);
+  }, [query, categoryId, status, lowStockOnly]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
       void loadProducts();
-    }, 180);
+    }, 280);
     return () => clearTimeout(timer);
   }, [loadProducts]);
 
@@ -326,6 +334,32 @@ export default function ProductsPage() {
             </tbody>
           </table>
         </div>
+        {total > PAGE_SIZE && (
+          <div className="flex items-center justify-between px-4 py-3 border-t border-slate-200 bg-slate-50/70 text-sm">
+            <span className="text-slate-600">
+              Trang <strong>{page}</strong> / {Math.max(1, Math.ceil(total / PAGE_SIZE))} ({total}{' '}
+              sản phẩm)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1 || loading}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 font-medium cursor-pointer"
+              >
+                Trước
+              </button>
+              <button
+                type="button"
+                disabled={page >= Math.ceil(total / PAGE_SIZE) || loading}
+                onClick={() => setPage((p) => Math.min(Math.ceil(total / PAGE_SIZE), p + 1))}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 font-medium cursor-pointer"
+              >
+                Sau
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {showCatModal && (

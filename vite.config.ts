@@ -5,4 +5,8 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), cloudflare()],
+  server: {
+    port: 5180,
+    strictPort: true,
+  },
 });

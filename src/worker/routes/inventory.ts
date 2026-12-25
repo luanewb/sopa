@@ -22,6 +22,31 @@ function daysBetweenDateKeys(fromKey: string, toKey: string): number {
   return Math.round((t2 - t1) / 86400000);
 }
 
+function addDaysToDateKey(dateKey: string, days: number): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate()
+  ).padStart(2, '0')}`;
+}
+
+function reverseLower(value?: string | null): string | null {
+  const trimmed = (value ?? '').trim().toLowerCase();
+  if (!trimmed) return null;
+  return [...trimmed].reverse().join('');
+}
+
+function nextPrefixBound(prefix: string): string {
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return prefix.slice(0, -1) + String.fromCharCode(last + 1);
+}
+
+function buildFtsQuery(q: string): string | null {
+  const tokens = q.match(/[\p{L}\p{N}]+/gu);
+  if (!tokens || tokens.length === 0) return null;
+  return tokens.map((t) => `"${t}"*`).join(' ');
+}
+
 async function generatePoCode(db: D1Database): Promise<string> {
   const prefix = `PN${compactDateKey()}-`;
   const row = await db
@@ -170,8 +195,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
 
   for (const item of data.items) {
     const row = await c.env.DB.prepare(
-      `SELECT p.id as product_id, p.cost_price,
-              COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as current_stock,
+      `SELECT p.id as product_id, p.cost_price, p.stock_qty as current_stock,
               pu.id as unit_id, pu.unit_name, pu.conversion_rate
        FROM products p
        INNER JOIN product_units pu ON pu.product_id = p.id
@@ -369,59 +393,150 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
 inventoryRoutes.get('/batches', async (c) => {
   const filter = (c.req.query('filter') ?? 'in_stock').trim();
   const q = (c.req.query('q') ?? '').trim();
+  const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+  const offset = Math.max(0, Number(c.req.query('offset') ?? 0) || 0);
   const todayVn = getVietnamDateKey();
+  const plus15End = `${addDaysToDateKey(todayVn, 15)}T23:59:59`;
+  const plus30End = `${addDaysToDateKey(todayVn, 30)}T23:59:59`;
+
+  const alertsPromise = c.env.DB.prepare(
+    `SELECT
+       SUM(CASE WHEN expiry_date < ? THEN 1 ELSE 0 END) as expired_count,
+       SUM(CASE WHEN expiry_date >= ? AND expiry_date <= ? THEN 1 ELSE 0 END) as expiring_15_count,
+       SUM(CASE WHEN expiry_date >= ? AND expiry_date <= ? THEN 1 ELSE 0 END) as expiring_30_count
+     FROM inventory_batches
+     WHERE quantity > 0 AND expiry_date IS NOT NULL AND expiry_date <= ?`
+  )
+    .bind(todayVn, todayVn, plus15End, todayVn, plus30End, plus30End)
+    .first<{
+      expired_count: number | null;
+      expiring_15_count: number | null;
+      expiring_30_count: number | null;
+    }>();
 
   const where: string[] = [];
   const params: (string | number)[] = [];
+  let orderBy = 'ORDER BY b.created_at DESC';
+
+  if (filter === 'in_stock') {
+    where.push('b.quantity != 0');
+    orderBy = 'ORDER BY b.created_at DESC';
+  } else if (filter === 'expired') {
+    where.push('b.quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date < ?');
+    params.push(todayVn);
+    orderBy = 'ORDER BY b.expiry_date ASC, b.created_at DESC';
+  } else if (filter === 'expiring_15') {
+    where.push(
+      'b.quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ? AND b.expiry_date <= ?'
+    );
+    params.push(todayVn, plus15End);
+    orderBy = 'ORDER BY b.expiry_date ASC, b.created_at DESC';
+  } else if (filter === 'expiring_30') {
+    where.push(
+      'b.quantity > 0 AND b.expiry_date IS NOT NULL AND b.expiry_date >= ? AND b.expiry_date <= ?'
+    );
+    params.push(todayVn, plus30End);
+    orderBy = 'ORDER BY b.expiry_date ASC, b.created_at DESC';
+  }
 
   if (q) {
+    const matchedIds = new Set<string>();
+    const hasWhitespace = /\s/.test(q);
+    const ftsQuery = buildFtsQuery(q);
+    const lookups: Promise<void>[] = [
+      c.env.DB.prepare('SELECT product_id as id FROM product_units WHERE barcode = ? LIMIT 10')
+        .bind(q)
+        .all<{ id: string }>()
+        .then((r) => {
+          for (const row of r.results) matchedIds.add(row.id);
+        }),
+      c.env.DB.prepare('SELECT id FROM products WHERE sku = ? LIMIT 10')
+        .bind(q)
+        .all<{ id: string }>()
+        .then((r) => {
+          for (const row of r.results) matchedIds.add(row.id);
+        }),
+    ];
+
+    if (!hasWhitespace && q.length >= 3) {
+      const rev = reverseLower(q);
+      if (rev) {
+        const revEnd = nextPrefixBound(rev);
+        lookups.push(
+          c.env.DB.prepare(
+            'SELECT product_id as id FROM product_units WHERE barcode_rev IS NOT NULL AND barcode_rev >= ? AND barcode_rev < ? LIMIT 50'
+          )
+            .bind(rev, revEnd)
+            .all<{ id: string }>()
+            .then((r) => {
+              for (const row of r.results) matchedIds.add(row.id);
+            }),
+          c.env.DB.prepare('SELECT id FROM products WHERE sku_rev >= ? AND sku_rev < ? LIMIT 50')
+            .bind(rev, revEnd)
+            .all<{ id: string }>()
+            .then((r) => {
+              for (const row of r.results) matchedIds.add(row.id);
+            })
+        );
+      }
+    }
+
+    if (ftsQuery) {
+      lookups.push(
+        c.env.DB.prepare(
+          `SELECT p.id
+           FROM products_fts
+           INNER JOIN products p ON p.rowid = products_fts.rowid
+           WHERE products_fts MATCH ?
+           LIMIT 100`
+        )
+          .bind(ftsQuery)
+          .all<{ id: string }>()
+          .then((r) => {
+            for (const row of r.results) matchedIds.add(row.id);
+          })
+      );
+    }
+
+    await Promise.all(lookups);
+    const idList = [...matchedIds].slice(0, 80);
     const like = `%${q}%`;
-    where.push('(p.name LIKE ? OR p.sku LIKE ? OR b.batch_code LIKE ?)');
-    params.push(like, like, like);
+    if (idList.length > 0) {
+      const placeholders = idList.map(() => '?').join(',');
+      where.push(`(b.batch_code LIKE ? OR b.product_id IN (${placeholders}))`);
+      params.push(like, ...idList);
+    } else {
+      where.push('b.batch_code LIKE ?');
+      params.push(like);
+    }
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const { results } = await c.env.DB.prepare(
-    `SELECT b.*, p.name as product_name, p.sku as product_sku, p.base_unit
-     FROM inventory_batches b
-     INNER JOIN products p ON p.id = b.product_id
-     ${whereClause}
-     ORDER BY CASE WHEN b.expiry_date IS NULL THEN 1 ELSE 0 END, b.expiry_date ASC, b.created_at DESC`
-  )
-    .bind(...params)
-    .all<Omit<BatchAlertItem, 'days_until_expiry'>>();
+  const [alertsRow, batchesRes] = await Promise.all([
+    alertsPromise,
+    c.env.DB.prepare(
+      `SELECT b.*, p.name as product_name, p.sku as product_sku, p.base_unit
+       FROM inventory_batches b
+       INNER JOIN products p ON p.id = b.product_id
+       ${whereClause}
+       ${orderBy}
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...params, limit, offset)
+      .all<Omit<BatchAlertItem, 'days_until_expiry'>>(),
+  ]);
 
-  let expiredCount = 0;
-  let expiring15Count = 0;
-  let expiring30Count = 0;
-
-  const enriched: BatchAlertItem[] = results.map((b) => {
-    const days = b.expiry_date ? daysBetweenDateKeys(todayVn, b.expiry_date.slice(0, 10)) : null;
-    if (b.quantity > 0 && days !== null) {
-      if (days < 0) expiredCount++;
-      else if (days <= 15) expiring15Count++;
-      else if (days <= 30) expiring30Count++;
-    }
-    return { ...b, days_until_expiry: days };
-  });
-
-  const filtered = enriched.filter((b) => {
-    if (filter === 'all') return true;
-    if (filter === 'in_stock') return b.quantity !== 0;
-    if (filter === 'expired') return b.quantity > 0 && b.days_until_expiry !== null && b.days_until_expiry < 0;
-    if (filter === 'expiring_15')
-      return b.quantity > 0 && b.days_until_expiry !== null && b.days_until_expiry >= 0 && b.days_until_expiry <= 15;
-    if (filter === 'expiring_30')
-      return b.quantity > 0 && b.days_until_expiry !== null && b.days_until_expiry >= 0 && b.days_until_expiry <= 30;
-    return true;
-  });
+  const enriched: BatchAlertItem[] = batchesRes.results.map((b) => ({
+    ...b,
+    days_until_expiry: b.expiry_date ? daysBetweenDateKeys(todayVn, b.expiry_date.slice(0, 10)) : null,
+  }));
 
   return c.json({
-    batches: filtered,
+    batches: enriched,
     alerts: {
-      expired_count: expiredCount,
-      expiring_15_count: expiring15Count,
-      expiring_30_count: expiring30Count + expiring15Count,
+      expired_count: alertsRow?.expired_count ?? 0,
+      expiring_15_count: alertsRow?.expiring_15_count ?? 0,
+      expiring_30_count: alertsRow?.expiring_30_count ?? 0,
     },
   });
 });
@@ -457,9 +572,7 @@ inventoryRoutes.post('/stocktake', async (c) => {
 
   for (const item of parsed.data.items) {
     const prod = await c.env.DB.prepare(
-      `SELECT id, cost_price,
-              COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = products.id), 0) as sys_stock
-       FROM products WHERE id = ?`
+      'SELECT id, cost_price, stock_qty as sys_stock FROM products WHERE id = ?'
     )
       .bind(item.product_id)
       .first<{ id: string; cost_price: number; sys_stock: number }>();

@@ -136,7 +136,7 @@ export default function PosPage() {
   const loadCatalog = useCallback(async () => {
     try {
       const res = await apiFetch<{ products: ProductWithUnits[] }>(
-        '/api/products?status=active&limit=300'
+        '/api/products?status=active&limit=24&skip_count=1'
       );
       setCatalog(res.products);
     } catch {

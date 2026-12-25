@@ -18,6 +18,23 @@ function normalizeNullable(value?: string | null): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function reverseLower(value?: string | null): string | null {
+  const trimmed = (value ?? '').trim().toLowerCase();
+  if (!trimmed) return null;
+  return [...trimmed].reverse().join('');
+}
+
+function nextPrefixBound(prefix: string): string {
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return prefix.slice(0, -1) + String.fromCharCode(last + 1);
+}
+
+function buildFtsQuery(q: string): string | null {
+  const tokens = q.match(/[\p{L}\p{N}]+/gu);
+  if (!tokens || tokens.length === 0) return null;
+  return tokens.map((t) => `"${t}"*`).join(' ');
+}
+
 function sanitizeProduct<T extends { cost_price?: number }>(product: T, role: UserRole): T {
   if (role === 'cashier') {
     const { cost_price: _hidden, ...rest } = product;
@@ -176,80 +193,204 @@ productsRoutes.get('/', requireAuth, async (c) => {
   const categoryId = (c.req.query('category_id') ?? '').trim();
   const status = (c.req.query('status') ?? 'active').trim();
   const lowStock = c.req.query('low_stock') === '1';
+  const skipCount = c.req.query('skip_count') === '1';
   const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
   const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 50) || 50));
   const offset = (page - 1) * limit;
 
-  const where: string[] = [];
-  const params: (string | number)[] = [];
+  const baseWhere: string[] = [];
+  const baseParams: (string | number)[] = [];
 
   if (status === 'active') {
-    where.push('p.is_active = 1');
+    baseWhere.push('p.is_active = 1');
   } else if (status === 'inactive') {
-    where.push('p.is_active = 0');
+    baseWhere.push('p.is_active = 0');
   }
 
   if (categoryId === '__none__') {
-    where.push('p.category_id IS NULL');
+    baseWhere.push('p.category_id IS NULL');
   } else if (categoryId) {
-    where.push('p.category_id = ?');
-    params.push(categoryId);
-  }
-
-  if (q) {
-    const like = `%${q}%`;
-    where.push(
-      `(p.name LIKE ? OR p.sku LIKE ? OR p.brand LIKE ? OR EXISTS (
-        SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?
-      ))`
-    );
-    params.push(like, like, like, like);
+    baseWhere.push('p.category_id = ?');
+    baseParams.push(categoryId);
   }
 
   if (lowStock) {
-    where.push(
-      'COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) <= p.min_stock'
+    baseWhere.push('p.stock_qty <= p.min_stock');
+  }
+
+  const selectCols = `p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
+            p.is_active, p.notes, p.created_at, p.updated_at,
+            p.stock_qty as total_stock`;
+
+  if (!q) {
+    const whereClause = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
+    const { results } = await c.env.DB.prepare(
+      `SELECT ${selectCols}
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       ${whereClause}
+       ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...baseParams, limit, offset)
+      .all<Omit<ProductWithUnits, 'units'>>();
+
+    let total = results.length;
+    if (!skipCount) {
+      if (status === 'active' && !categoryId && !lowStock) {
+        const stats = await c.env.DB.prepare(
+          'SELECT active_products_count as total FROM store_stats WHERE id = 1'
+        ).first<{ total: number }>();
+        total = stats?.total ?? results.length;
+      } else if (status === 'active' && !categoryId && lowStock) {
+        const stats = await c.env.DB.prepare(
+          'SELECT low_stock_products_count as total FROM store_stats WHERE id = 1'
+        ).first<{ total: number }>();
+        total = stats?.total ?? results.length;
+      } else if (status === 'active' && categoryId && categoryId !== '__none__' && !lowStock) {
+        const cat = await c.env.DB.prepare(
+          'SELECT product_count as total FROM categories WHERE id = ?'
+        )
+          .bind(categoryId)
+          .first<{ total: number }>();
+        total = cat?.total ?? results.length;
+      } else {
+        const countRow = await c.env.DB.prepare(
+          `SELECT COUNT(*) as total FROM products p ${whereClause}`
+        )
+          .bind(...baseParams)
+          .first<{ total: number }>();
+        total = countRow?.total ?? 0;
+      }
+    }
+
+    const products = await attachUnits(c.env.DB, results, user.role);
+    return c.json({ products, total, page, limit });
+  }
+
+  // Indexed search using exact, reversed suffix, prefix, and FTS5
+  const scoreMap = new Map<string, number>();
+  const addScore = (id: string, score: number) => {
+    const prev = scoreMap.get(id);
+    if (prev === undefined || score < prev) scoreMap.set(id, score);
+  };
+
+  const hasWhitespace = /\s/.test(q);
+  const ftsQuery = buildFtsQuery(q);
+  const tasks: Promise<void>[] = [
+    c.env.DB.prepare('SELECT product_id as id FROM product_units WHERE barcode = ? LIMIT 10')
+      .bind(q)
+      .all<{ id: string }>()
+      .then((r) => {
+        for (const row of r.results) addScore(row.id, 0);
+      }),
+    c.env.DB.prepare('SELECT id FROM products WHERE sku = ? LIMIT 10')
+      .bind(q)
+      .all<{ id: string }>()
+      .then((r) => {
+        for (const row of r.results) addScore(row.id, 0);
+      }),
+  ];
+
+  if (!hasWhitespace && q.length >= 3) {
+    const rev = reverseLower(q);
+    if (rev) {
+      const revEnd = nextPrefixBound(rev);
+      tasks.push(
+        c.env.DB.prepare(
+          'SELECT product_id as id FROM product_units WHERE barcode_rev IS NOT NULL AND barcode_rev >= ? AND barcode_rev < ? LIMIT 60'
+        )
+          .bind(rev, revEnd)
+          .all<{ id: string }>()
+          .then((r) => {
+            for (const row of r.results) addScore(row.id, 1);
+          }),
+        c.env.DB.prepare('SELECT id FROM products WHERE sku_rev >= ? AND sku_rev < ? LIMIT 60')
+          .bind(rev, revEnd)
+          .all<{ id: string }>()
+          .then((r) => {
+            for (const row of r.results) addScore(row.id, 1);
+          })
+      );
+    }
+  }
+
+  if (!hasWhitespace) {
+    const qEnd = nextPrefixBound(q);
+    tasks.push(
+      c.env.DB.prepare(
+        'SELECT product_id as id FROM product_units WHERE barcode >= ? AND barcode < ? LIMIT 60'
+      )
+        .bind(q, qEnd)
+        .all<{ id: string }>()
+        .then((r) => {
+          for (const row of r.results) addScore(row.id, 2);
+        }),
+      c.env.DB.prepare('SELECT id FROM products WHERE sku >= ? AND sku < ? LIMIT 60')
+        .bind(q, qEnd)
+        .all<{ id: string }>()
+        .then((r) => {
+          for (const row of r.results) addScore(row.id, 2);
+        })
     );
   }
 
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const orderByClause = q
-    ? `ORDER BY
-        CASE
-          WHEN p.sku = ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode = ?) THEN 0
-          WHEN p.sku LIKE ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?) THEN 1
-          WHEN p.sku LIKE ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?) THEN 2
-          ELSE 3
-        END ASC,
-        p.name COLLATE NOCASE ASC`
-    : 'ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC';
-  const orderParams = q ? [q, q, `%${q}`, `%${q}`, `%${q}%`, `%${q}%`] : [];
+  if (ftsQuery) {
+    tasks.push(
+      c.env.DB.prepare(
+        `SELECT p.id
+         FROM products_fts
+         INNER JOIN products p ON p.rowid = products_fts.rowid
+         WHERE products_fts MATCH ?
+         LIMIT 200`
+      )
+        .bind(ftsQuery)
+        .all<{ id: string }>()
+        .then((r) => {
+          for (const row of r.results) addScore(row.id, 3);
+        })
+    );
+  }
 
-  const countRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) as total FROM products p ${whereClause}`
-  )
-    .bind(...params)
-    .first<{ total: number }>();
+  await Promise.all(tasks);
 
-  const { results } = await c.env.DB.prepare(
-    `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
-            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
-            p.is_active, p.notes, p.created_at, p.updated_at,
-            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
-     FROM products p
-     LEFT JOIN categories c ON c.id = p.category_id
-     ${whereClause}
-     ${orderByClause}
-     LIMIT ? OFFSET ?`
-  )
-    .bind(...params, ...orderParams, limit, offset)
-    .all<Omit<ProductWithUnits, 'units'>>();
+  if (scoreMap.size === 0) {
+    return c.json({ products: [], total: 0, page, limit });
+  }
 
-  const products = await attachUnits(c.env.DB, results, user.role);
+  const candidateIds = [...scoreMap.keys()];
+  const matched: Omit<ProductWithUnits, 'units'>[] = [];
+  const chunkSize = 80;
+  for (let i = 0; i < candidateIds.length; i += chunkSize) {
+    const chunk = candidateIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const conds = [`p.id IN (${placeholders})`, ...baseWhere];
+    const { results } = await c.env.DB.prepare(
+      `SELECT ${selectCols}
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE ${conds.join(' AND ')}`
+    )
+      .bind(...chunk, ...baseParams)
+      .all<Omit<ProductWithUnits, 'units'>>();
+    matched.push(...results);
+  }
+
+  matched.sort((a, b) => {
+    const sa = scoreMap.get(a.id) ?? 9;
+    const sb = scoreMap.get(b.id) ?? 9;
+    if (sa !== sb) return sa - sb;
+    return a.name.localeCompare(b.name, 'vi');
+  });
+
+  const total = matched.length;
+  const pageRows = matched.slice(offset, offset + limit);
+  const products = await attachUnits(c.env.DB, pageRows, user.role);
 
   return c.json({
     products,
-    total: countRow?.total ?? 0,
+    total,
     page,
     limit,
   });
@@ -288,35 +429,38 @@ productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
   }
 
   if (!matchedUnit && code.length >= 4) {
-    const suffixLike = `%${code}`;
-    const { results: suffixUnits } = await c.env.DB.prepare(
-      `SELECT pu.id, pu.product_id, pu.unit_name, pu.conversion_rate, pu.barcode, pu.sell_price, pu.is_base
-       FROM product_units pu
-       INNER JOIN products p ON p.id = pu.product_id
-       WHERE pu.barcode LIKE ? AND p.is_active = 1
-       LIMIT 2`
-    )
-      .bind(suffixLike)
-      .all<ProductUnit>();
-
-    if (suffixUnits.length === 1) {
-      matchedUnit = suffixUnits[0];
-    } else if (suffixUnits.length === 0) {
-      const { results: suffixSkus } = await c.env.DB.prepare(
-        `SELECT id FROM products WHERE sku LIKE ? AND is_active = 1 LIMIT 2`
+    const rev = reverseLower(code);
+    if (rev) {
+      const revEnd = nextPrefixBound(rev);
+      const { results: suffixUnits } = await c.env.DB.prepare(
+        `SELECT pu.id, pu.product_id, pu.unit_name, pu.conversion_rate, pu.barcode, pu.sell_price, pu.is_base
+         FROM product_units pu
+         INNER JOIN products p ON p.id = pu.product_id
+         WHERE pu.barcode_rev IS NOT NULL AND pu.barcode_rev >= ? AND pu.barcode_rev < ? AND p.is_active = 1
+         LIMIT 2`
       )
-        .bind(suffixLike)
-        .all<{ id: string }>();
-      if (suffixSkus.length === 1) {
-        matchedUnit = await c.env.DB.prepare(
-          `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
-           FROM product_units
-           WHERE product_id = ?
-           ORDER BY is_base DESC, conversion_rate ASC
-           LIMIT 1`
+        .bind(rev, revEnd)
+        .all<ProductUnit>();
+
+      if (suffixUnits.length === 1) {
+        matchedUnit = suffixUnits[0];
+      } else if (suffixUnits.length === 0) {
+        const { results: suffixSkus } = await c.env.DB.prepare(
+          `SELECT id FROM products WHERE sku_rev >= ? AND sku_rev < ? AND is_active = 1 LIMIT 2`
         )
-          .bind(suffixSkus[0].id)
-          .first<ProductUnit>();
+          .bind(rev, revEnd)
+          .all<{ id: string }>();
+        if (suffixSkus.length === 1) {
+          matchedUnit = await c.env.DB.prepare(
+            `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
+             FROM product_units
+             WHERE product_id = ?
+             ORDER BY is_base DESC, conversion_rate ASC
+             LIMIT 1`
+          )
+            .bind(suffixSkus[0].id)
+            .first<ProductUnit>();
+        }
       }
     }
   }
@@ -329,7 +473,7 @@ productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
     `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
             p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
             p.is_active, p.notes, p.created_at, p.updated_at,
-            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
+            p.stock_qty as total_stock
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id
      WHERE p.id = ?`
@@ -356,7 +500,7 @@ productsRoutes.get('/:id', requireAuth, async (c) => {
     `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
             p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
             p.is_active, p.notes, p.created_at, p.updated_at,
-            COALESCE((SELECT SUM(b.quantity) FROM inventory_batches b WHERE b.product_id = p.id), 0) as total_stock
+            p.stock_qty as total_stock
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id
      WHERE p.id = ?`
@@ -433,11 +577,12 @@ productsRoutes.post('/', requireAuth, requireRole('admin', 'warehouse'), async (
 
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
-      `INSERT INTO products (id, sku, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO products (id, sku, sku_rev, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       productId,
       sku,
+      reverseLower(sku) ?? '',
       data.name,
       categoryId,
       data.brand,
@@ -458,9 +603,18 @@ productsRoutes.post('/', requireAuth, requireRole('admin', 'warehouse'), async (
     const unitId = crypto.randomUUID();
     stmts.push(
       c.env.DB.prepare(
-        `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).bind(unitId, productId, u.unit_name, u.conversion_rate, u.barcode, u.sell_price, u.is_base)
+        `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, barcode_rev, sell_price, is_base)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        unitId,
+        productId,
+        u.unit_name,
+        u.conversion_rate,
+        u.barcode,
+        reverseLower(u.barcode),
+        u.sell_price,
+        u.is_base
+      )
     );
     createdUnits.push({
       id: unitId,
@@ -612,11 +766,12 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `UPDATE products
-       SET sku = ?, name = ?, category_id = ?, brand = ?, base_unit = ?, cost_price = ?,
+       SET sku = ?, sku_rev = ?, name = ?, category_id = ?, brand = ?, base_unit = ?, cost_price = ?,
            vat_rate = ?, min_stock = ?, track_batch = ?, is_active = ?, notes = ?, updated_at = ?
        WHERE id = ?`
     ).bind(
       sku,
+      reverseLower(sku) ?? '',
       data.name,
       categoryId,
       data.brand,
@@ -630,7 +785,9 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
       now,
       id
     ),
-    c.env.DB.prepare('UPDATE product_units SET barcode = NULL WHERE product_id = ?').bind(id),
+    c.env.DB.prepare(
+      'UPDATE product_units SET barcode = NULL, barcode_rev = NULL WHERE product_id = ?'
+    ).bind(id),
   ];
 
   for (const remId of toRemove) {
@@ -642,21 +799,31 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
       stmts.push(
         c.env.DB.prepare(
           `UPDATE product_units
-           SET unit_name = ?, conversion_rate = ?, barcode = ?, sell_price = ?, is_base = ?
+           SET unit_name = ?, conversion_rate = ?, barcode = ?, barcode_rev = ?, sell_price = ?, is_base = ?
            WHERE id = ? AND product_id = ?`
-        ).bind(u.unit_name, u.conversion_rate, u.barcode, u.sell_price, u.is_base, u.id, id)
+        ).bind(
+          u.unit_name,
+          u.conversion_rate,
+          u.barcode,
+          reverseLower(u.barcode),
+          u.sell_price,
+          u.is_base,
+          u.id,
+          id
+        )
       );
     } else {
       stmts.push(
         c.env.DB.prepare(
-          `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, barcode_rev, sell_price, is_base)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           crypto.randomUUID(),
           id,
           u.unit_name,
           u.conversion_rate,
           u.barcode,
+          reverseLower(u.barcode),
           u.sell_price,
           u.is_base
         )
@@ -963,9 +1130,9 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
         stmts.push(
           c.env.DB.prepare(
             `UPDATE product_units
-             SET unit_name = ?, sell_price = ?, barcode = COALESCE(?, barcode)
+             SET unit_name = ?, sell_price = ?, barcode = COALESCE(?, barcode), barcode_rev = COALESCE(?, barcode_rev)
              WHERE product_id = ? AND is_base = 1`
-          ).bind(baseUnitName, sellPrice, safeBaseBc, existingId)
+          ).bind(baseUnitName, sellPrice, safeBaseBc, reverseLower(safeBaseBc), existingId)
         );
 
         if (extraUnitName && extraRate > 1) {
@@ -984,17 +1151,25 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
             stmts.push(
               c.env.DB.prepare(
                 `UPDATE product_units
-                 SET conversion_rate = ?, sell_price = ?, barcode = COALESCE(?, barcode)
+                 SET conversion_rate = ?, sell_price = ?, barcode = COALESCE(?, barcode), barcode_rev = COALESCE(?, barcode_rev)
                  WHERE id = ?`
-              ).bind(extraRate, extraSellPrice, safeExtraBc, existUnitId)
+              ).bind(extraRate, extraSellPrice, safeExtraBc, reverseLower(safeExtraBc), existUnitId)
             );
           } else {
             const newUnitId = crypto.randomUUID();
             stmts.push(
               c.env.DB.prepare(
-                `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
-                 VALUES (?, ?, ?, ?, ?, ?, 0)`
-              ).bind(newUnitId, existingId, extraUnitName, extraRate, safeExtraBc, extraSellPrice)
+                `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, barcode_rev, sell_price, is_base)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
+              ).bind(
+                newUnitId,
+                existingId,
+                extraUnitName,
+                extraRate,
+                safeExtraBc,
+                reverseLower(safeExtraBc),
+                extraSellPrice
+              )
             );
             existingUnitsByProduct.set(unitKey, newUnitId);
           }
@@ -1012,11 +1187,12 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
 
         const stmts: D1PreparedStatement[] = [
           c.env.DB.prepare(
-            `INSERT INTO products (id, sku, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`
+            `INSERT INTO products (id, sku, sku_rev, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`
           ).bind(
             newId,
             sku,
+            reverseLower(sku) ?? '',
             name,
             categoryId,
             brand,
@@ -1029,9 +1205,9 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
             now
           ),
           c.env.DB.prepare(
-            `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
-             VALUES (?, ?, ?, 1, ?, ?, 1)`
-          ).bind(crypto.randomUUID(), newId, baseUnitName, safeBaseBc, sellPrice),
+            `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, barcode_rev, sell_price, is_base)
+             VALUES (?, ?, ?, 1, ?, ?, ?, 1)`
+          ).bind(crypto.randomUUID(), newId, baseUnitName, safeBaseBc, reverseLower(safeBaseBc), sellPrice),
         ];
 
         skuToProductId.set(sku, newId);
@@ -1045,9 +1221,17 @@ productsRoutes.post('/import', requireAuth, requireRole('admin', 'warehouse'), a
           const newUnitId = crypto.randomUUID();
           stmts.push(
             c.env.DB.prepare(
-              `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base)
-               VALUES (?, ?, ?, ?, ?, ?, 0)`
-            ).bind(newUnitId, newId, extraUnitName, extraRate, safeExtraBc, extraSellPrice)
+              `INSERT INTO product_units (id, product_id, unit_name, conversion_rate, barcode, barcode_rev, sell_price, is_base)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
+            ).bind(
+              newUnitId,
+              newId,
+              extraUnitName,
+              extraRate,
+              safeExtraBc,
+              reverseLower(safeExtraBc),
+              extraSellPrice
+            )
           );
           if (safeExtraBc) barcodeToProductId.set(safeExtraBc, newId);
           existingUnitsByProduct.set(`${newId}::${extraUnitName.toLowerCase()}`, newUnitId);

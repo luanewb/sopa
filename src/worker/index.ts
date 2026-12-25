@@ -28,6 +28,21 @@ app.onError((err, c) => {
       timestamp: new Date().toISOString(),
     })
   );
+  const msg = (err.message ?? '').toLowerCase();
+  if (
+    msg.includes('free tier') ||
+    msg.includes('daily row read limit') ||
+    msg.includes('daily row write limit') ||
+    msg.includes('code: 7500')
+  ) {
+    return c.json(
+      {
+        error:
+          'Cơ sở dữ liệu Cloudflare D1 đã hết hạn mức miễn phí trong ngày (tự mở lại lúc 07:00 sáng giờ VN, hoặc cần nâng cấp gói Cloudflare Workers Paid).',
+      },
+      503
+    );
+  }
   return c.json({ error: 'Đã xảy ra lỗi hệ thống. Vui lòng thử lại.' }, 500);
 });
 

@@ -12,12 +12,9 @@ const categorySchema = z.object({
 
 categoriesRoutes.get('/', requireAuth, async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT c.id, c.name, c.description, c.created_at,
-            COUNT(CASE WHEN p.is_active = 1 THEN 1 END) as product_count
-     FROM categories c
-     LEFT JOIN products p ON p.category_id = c.id
-     GROUP BY c.id
-     ORDER BY c.name COLLATE NOCASE ASC`
+    `SELECT id, name, description, product_count, created_at
+     FROM categories
+     ORDER BY name COLLATE NOCASE ASC`
   ).all<Category>();
 
   return c.json({ categories: results });
