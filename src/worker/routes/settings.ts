@@ -1,12 +1,18 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type { StoreSettings } from '../../shared/types';
+import type { AuditLog, StoreSettings } from '../../shared/types';
+import { logAudit } from '../lib/audit';
+import { getVietnamDayRangeUtc } from '../lib/dates';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const settingsRoutes = new Hono<AppEnv>();
 
 const updateSettingsSchema = z.object({
   store_name: z.string().trim().min(2, 'Tên cửa hàng tối thiểu 2 ký tự').max(120),
+  store_code: z.string().trim().max(30).optional().default('CN01'),
+  representative: z.string().trim().max(100).optional().default(''),
+  website: z.string().trim().max(150).optional().default(''),
+  industry: z.string().trim().max(120).optional().default('Siêu thị mini / Tạp hóa'),
   phone: z.string().trim().max(30).default(''),
   address: z.string().trim().max(255).default(''),
   tax_code: z.string().trim().max(30).default(''),
@@ -21,7 +27,9 @@ const updateSettingsSchema = z.object({
   points_earn_rate: z.coerce.number().int().min(1000).max(10000000).default(10000),
   points_redeem_value: z.coerce.number().int().min(0).max(1000000).default(1000),
   einvoice_provider: z.string().trim().max(40).default(''),
-  einvoice_config_json: z.string().max(4000).optional(),
+  einvoice_config_json: z.string().max(8000).optional(),
+  sales_config_json: z.string().max(8000).optional(),
+  print_templates_json: z.string().max(40000).optional(),
 });
 
 settingsRoutes.get('/', requireAuth, async (c) => {
@@ -38,6 +46,7 @@ settingsRoutes.get('/', requireAuth, async (c) => {
 });
 
 settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
+  const user = c.get('user');
   const body = await c.req.json().catch(() => null);
   const parsed = updateSettingsSchema.safeParse(body);
   if (!parsed.success) {
@@ -58,7 +67,15 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
         : 0
       : data.vat_included_in_price;
 
-  let einvoiceConfigJson = '{}';
+  const existing = await c.env.DB.prepare(
+    'SELECT einvoice_config_json, sales_config_json, print_templates_json FROM store_settings WHERE id = 1'
+  ).first<{
+    einvoice_config_json: string;
+    sales_config_json?: string;
+    print_templates_json?: string;
+  }>();
+
+  let einvoiceConfigJson = existing?.einvoice_config_json ?? '{}';
   if (data.einvoice_config_json !== undefined) {
     try {
       const parsedJson = JSON.parse(data.einvoice_config_json);
@@ -69,12 +86,31 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
     } catch {
       return c.json({ error: 'Cấu hình HĐĐT không đúng định dạng JSON.' }, 400);
     }
-  } else {
-    const existing = await c.env.DB.prepare(
-      'SELECT einvoice_config_json FROM store_settings WHERE id = 1'
-    ).first<{ einvoice_config_json: string }>();
-    if (existing) {
-      einvoiceConfigJson = existing.einvoice_config_json;
+  }
+
+  let salesConfigJson = existing?.sales_config_json ?? '{}';
+  if (data.sales_config_json !== undefined) {
+    try {
+      const parsedJson = JSON.parse(data.sales_config_json);
+      if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
+        return c.json({ error: 'Cấu hình bán hàng không hợp lệ.' }, 400);
+      }
+      salesConfigJson = JSON.stringify(parsedJson);
+    } catch {
+      return c.json({ error: 'Cấu hình bán hàng không đúng định dạng JSON.' }, 400);
+    }
+  }
+
+  let printTemplatesJson = existing?.print_templates_json ?? '{}';
+  if (data.print_templates_json !== undefined) {
+    try {
+      const parsedJson = JSON.parse(data.print_templates_json);
+      if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
+        return c.json({ error: 'Cấu hình mẫu in không hợp lệ.' }, 400);
+      }
+      printTemplatesJson = JSON.stringify(parsedJson);
+    } catch {
+      return c.json({ error: 'Cấu hình mẫu in không đúng định dạng JSON.' }, 400);
     }
   }
 
@@ -82,6 +118,10 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
   await c.env.DB.prepare(
     `UPDATE store_settings
      SET store_name = ?,
+         store_code = ?,
+         representative = ?,
+         website = ?,
+         industry = ?,
          phone = ?,
          address = ?,
          tax_code = ?,
@@ -97,11 +137,17 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
          points_redeem_value = ?,
          einvoice_provider = ?,
          einvoice_config_json = ?,
+         sales_config_json = ?,
+         print_templates_json = ?,
          updated_at = ?
      WHERE id = 1`
   )
     .bind(
       data.store_name,
+      data.store_code,
+      data.representative,
+      data.website,
+      data.industry,
       data.phone,
       data.address,
       data.tax_code,
@@ -117,12 +163,52 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
       data.points_redeem_value,
       data.einvoice_provider,
       einvoiceConfigJson,
+      salesConfigJson,
+      printTemplatesJson,
       now
     )
     .run();
 
+  await logAudit(c.env.DB, user, 'Thiết lập', 'Cập nhật', `Cập nhật cấu hình cửa hàng ${data.store_name}`);
+
   const updated = await c.env.DB.prepare('SELECT * FROM store_settings WHERE id = 1').first<StoreSettings>();
   return c.json({ store: updated, message: 'Đã lưu cài đặt cửa hàng.' });
+});
+
+settingsRoutes.get('/audit-logs', requireAuth, requireRole('admin'), async (c) => {
+  const from = (c.req.query('from') ?? '').trim();
+  const to = (c.req.query('to') ?? '').trim();
+  const userId = (c.req.query('user_id') ?? '').trim();
+  const moduleQ = (c.req.query('module') ?? '').trim();
+  const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (from) {
+    where.push('created_at >= ?');
+    params.push(getVietnamDayRangeUtc(from).startIso);
+  }
+  if (to) {
+    where.push('created_at < ?');
+    params.push(getVietnamDayRangeUtc(to).endIso);
+  }
+  if (userId) {
+    where.push('user_id = ?');
+    params.push(userId);
+  }
+  if (moduleQ) {
+    where.push('(module LIKE ? OR action LIKE ? OR description LIKE ?)');
+    params.push(`%${moduleQ}%`, `%${moduleQ}%`, `%${moduleQ}%`);
+  }
+
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { results } = await c.env.DB.prepare(
+    `SELECT * FROM audit_logs ${whereClause} ORDER BY created_at DESC LIMIT ?`
+  )
+    .bind(...params, limit)
+    .all<AuditLog>();
+
+  return c.json({ logs: results });
 });
 
 export default settingsRoutes;

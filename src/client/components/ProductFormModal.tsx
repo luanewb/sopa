@@ -39,6 +39,10 @@ export default function ProductFormModal({
   const [costPrice, setCostPrice] = useState(product?.cost_price ?? 0);
   const [vatRate, setVatRate] = useState(product?.vat_rate ?? 8);
   const [minStock, setMinStock] = useState(product?.min_stock ?? 5);
+  const [maxStock, setMaxStock] = useState(product?.max_stock ?? 100);
+  const [allowNegative, setAllowNegative] = useState((product?.allow_negative_stock ?? 1) === 1);
+  const [showOnPos, setShowOnPos] = useState((product?.show_on_pos ?? 1) === 1);
+  const [imageUrl, setImageUrl] = useState(product?.image_url ?? '');
   const [initialStock, setInitialStock] = useState(0);
   const [trackBatch, setTrackBatch] = useState((product?.track_batch ?? 1) === 1);
   const [isActive, setIsActive] = useState((product?.is_active ?? 1) === 1);
@@ -119,6 +123,10 @@ export default function ProductFormModal({
         cost_price: Math.round(Number(costPrice) || 0),
         vat_rate: Number(vatRate),
         min_stock: Number(minStock) || 0,
+        max_stock: Number(maxStock) || 100,
+        allow_negative_stock: allowNegative ? 1 : 0,
+        show_on_pos: showOnPos ? 1 : 0,
+        image_url: imageUrl.trim(),
         track_batch: trackBatch ? 1 : 0,
         is_active: isActive ? 1 : 0,
         notes: notes.trim(),
@@ -408,6 +416,51 @@ export default function ProductFormModal({
                 </tbody>
               </table>
             </div>
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Tồn kho tối đa (Định mức)
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={maxStock}
+                onChange={(e) => setMaxStock(Number(e.target.value) || 0)}
+                className="suno-input w-full"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                URL hình ảnh sản phẩm
+              </label>
+              <input
+                type="text"
+                value={imageUrl}
+                onChange={(e) => setImageUrl(e.target.value)}
+                placeholder="https://..."
+                className="suno-input w-full"
+              />
+            </div>
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowNegative}
+                onChange={(e) => setAllowNegative(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-[#0088ff]"
+              />
+              <span>Cho phép bán âm</span>
+            </label>
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showOnPos}
+                onChange={(e) => setShowOnPos(e.target.checked)}
+                className="w-4 h-4 rounded border-slate-300 text-[#0088ff]"
+              />
+              <span>Hiển thị ra POS - Bán hàng</span>
+            </label>
           </div>
 
           <div className="grid sm:grid-cols-2 gap-4 pt-2">

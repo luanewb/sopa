@@ -1,613 +1,935 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  Plus,
+  Minus,
   Search,
+  Download,
   Printer,
+  Copy,
+  Trash2,
+  Monitor,
+  ShoppingCart,
+  ArrowLeft,
   RotateCcw,
-  ReceiptText,
-  Clock,
-  X,
-  FileCheck2,
+  FileCheck,
+  ChevronDown,
 } from 'lucide-react';
-import type { Order, OrderDetail, Shift } from '../../shared/types';
-import { ApiError, apiFetch, formatDateTime, formatVnd } from '../lib/api';
+import type { Order, OrderDetail } from '../../shared/types';
+import { useAuth } from '../context/AuthContext';
+import { ApiError, apiFetch } from '../lib/api';
+import { exportRowsToExcel } from '../lib/excel';
+import {
+  formatMoney,
+  formatVnDate,
+  monthStartDateInput,
+  SunoDateRangeBar,
+  SunoModal,
+  SunoPaginationFooter,
+  todayDateInput,
+} from '../components/SunoUI';
 import ReceiptPrintModal from '../components/ReceiptPrintModal';
 
-type DatePreset = 'today' | 'week' | 'month' | 'all';
-
-function getDateKeyOffset(daysOffset: number): string {
-  const vnNow = new Date(Date.now() + 7 * 3600 * 1000 + daysOffset * 86400 * 1000);
-  return `${vnNow.getUTCFullYear()}-${String(vnNow.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    vnNow.getUTCDate()
-  ).padStart(2, '0')}`;
+interface StaffOption {
+  id: string;
+  full_name: string;
 }
 
+const WORKFLOW_LABELS: Record<string, { label: string; cls: string }> = {
+  draft: { label: 'Lưu tạm', cls: 'suno-badge suno-badge-orange' },
+  ordered: { label: 'Đã đặt', cls: 'suno-badge suno-badge-blue' },
+  confirmed: { label: 'Xác nhận', cls: 'suno-badge suno-badge-blue' },
+  shipping: { label: 'Giao hàng', cls: 'suno-badge suno-badge-orange' },
+  completed: { label: 'Hoàn thành', cls: 'suno-badge suno-badge-green' },
+  cancelled: { label: 'Đã hủy', cls: 'suno-badge suno-badge-red' },
+};
+
 export default function OrdersPage() {
-  const [tab, setTab] = useState<'orders' | 'shifts'>('orders');
+  const { store } = useAuth();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+
+  const [channel, setChannel] = useState<'all' | 'pos' | 'online'>(() =>
+    searchParams.get('channel') === 'online' ? 'online' : 'all'
+  );
+  const [orderFilter, setOrderFilter] = useState<'all' | 'deleted' | 'debt' | 'supplier_return'>('all');
+  const [q, setQ] = useState('');
+  const [cashierId, setCashierId] = useState('');
+  const [workflowFilter, setWorkflowFilter] = useState('');
+  const [from, setFrom] = useState(monthStartDateInput());
+  const [to, setTo] = useState(todayDateInput());
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
+
   const [orders, setOrders] = useState<Order[]>([]);
-  const [summary, setSummary] = useState({
-    sale_count: 0,
-    return_count: 0,
-    total_sales: 0,
-    total_returns: 0,
-  });
-  const [shifts, setShifts] = useState<Shift[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [total, setTotal] = useState(0);
+  const [summary, setSummary] = useState<{
+    sale_count: number;
+    return_count: number;
+    total_sales: number;
+    total_returns: number;
+    total_debt: number;
+    breakdown?: Record<string, number>;
+  }>({ sale_count: 0, return_count: 0, total_sales: 0, total_returns: 0, total_debt: 0 });
+  const [staff, setStaff] = useState<StaffOption[]>([]);
+  const [loading, setLoading] = useState(false);
 
-  const [query, setQuery] = useState('');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'sale' | 'return'>('all');
-  const [preset, setPreset] = useState<DatePreset>('today');
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedDetail, setExpandedDetail] = useState<OrderDetail | null>(null);
 
+  const [selectedOrder, setSelectedOrder] = useState<OrderDetail | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
   const [printOrder, setPrintOrder] = useState<OrderDetail | null>(null);
-  const [returnTarget, setReturnTarget] = useState<OrderDetail | null>(null);
+
+  const [returnModalOrder, setReturnModalOrder] = useState<OrderDetail | null>(null);
   const [returnQtys, setReturnQtys] = useState<Record<string, number>>({});
   const [refundMethod, setRefundMethod] = useState<'cash' | 'transfer'>('cash');
   const [returnNotes, setReturnNotes] = useState('');
-  const [returning, setReturning] = useState(false);
-  const [issuingId, setIssuingId] = useState<string | null>(null);
-  const [notice, setNotice] = useState('');
+
+  const [showQtyPop, setShowQtyPop] = useState(false);
+  const [showMoneyPop, setShowMoneyPop] = useState(false);
+  const [msg, setMsg] = useState('');
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
-    setError('');
     try {
-      const params = new URLSearchParams();
-      if (query.trim()) params.set('q', query.trim());
-      params.set('type', typeFilter);
-      if (preset === 'today') {
-        const d = getDateKeyOffset(0);
-        params.set('from', d);
-        params.set('to', d);
-      } else if (preset === 'week') {
-        params.set('from', getDateKeyOffset(-6));
-        params.set('to', getDateKeyOffset(0));
-      } else if (preset === 'month') {
-        const today = getDateKeyOffset(0);
-        params.set('from', `${today.slice(0, 7)}-01`);
-        params.set('to', today);
-      }
+      const qs = new URLSearchParams({
+        from,
+        to,
+        page: String(page),
+        limit: String(limit),
+      });
+      if (q.trim()) qs.set('q', q.trim());
+      if (channel !== 'all') qs.set('channel', channel);
+      if (orderFilter !== 'all') qs.set('filter', orderFilter);
+      if (cashierId) qs.set('cashier_id', cashierId);
+      if (workflowFilter) qs.set('workflow_status', workflowFilter);
+      if (searchParams.get('type') === 'return') qs.set('type', 'return');
+
       const res = await apiFetch<{
         orders: Order[];
-        summary: {
-          sale_count: number;
-          return_count: number;
-          total_sales: number;
-          total_returns: number;
-        };
-      }>(`/api/orders?${params.toString()}`);
+        total: number;
+        summary: typeof summary;
+      }>(`/api/orders?${qs.toString()}`);
       setOrders(res.orders);
+      setTotal(res.total);
       setSummary(res.summary);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được danh sách đơn hàng.');
+    } catch {
+      // ignore
     } finally {
       setLoading(false);
     }
-  }, [query, typeFilter, preset]);
+  }, [cashierId, channel, from, limit, orderFilter, page, q, searchParams, to, workflowFilter]);
 
-  const loadShifts = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const res = await apiFetch<{ shifts: Shift[] }>('/api/shifts?limit=100');
-      setShifts(res.shifts);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được lịch sử ca.');
-    } finally {
-      setLoading(false);
-    }
+  useEffect(() => {
+    apiFetch<{ users: StaffOption[] }>('/api/users/list-brief')
+      .then((r) => setStaff(r.users))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (tab === 'orders') {
-      const t = setTimeout(() => void loadOrders(), 160);
-      return () => clearTimeout(t);
-    } else {
-      void loadShifts();
-    }
-  }, [tab, loadOrders, loadShifts]);
+    void loadOrders();
+  }, [loadOrders]);
 
-  async function openPrint(orderId: string) {
-    setError('');
+  useEffect(() => {
+    const openId = searchParams.get('open');
+    if (openId) {
+      void openDetail(openId);
+    }
+  }, [searchParams]);
+
+  async function openDetail(id: string) {
     try {
-      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${orderId}`);
+      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${id}`);
+      setSelectedOrder(res.order);
+      setNoteDraft(res.order.notes || '');
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Không tải được chi tiết đơn.');
+    }
+  }
+
+  async function toggleExpand(id: string) {
+    if (expandedId === id) {
+      setExpandedId(null);
+      setExpandedDetail(null);
+      return;
+    }
+    setExpandedId(id);
+    try {
+      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${id}`);
+      setExpandedDetail(res.order);
+    } catch {
+      setExpandedDetail(null);
+    }
+  }
+
+  async function handlePrint(id: string) {
+    try {
+      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${id}`);
       setPrintOrder(res.order);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được chi tiết hóa đơn.');
+    } catch {
+      // ignore
     }
   }
 
-  async function openReturn(orderId: string) {
-    setError('');
+  async function handleUpdateStatus(id: string, nextStatus: string) {
     try {
-      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${orderId}`);
-      setReturnTarget(res.order);
-      setReturnQtys({});
-      setRefundMethod('cash');
-      setReturnNotes('');
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được chi tiết hóa đơn.');
-    }
-  }
-
-  async function handleIssueEinvoice(orderId: string) {
-    setError('');
-    setNotice('');
-    setIssuingId(orderId);
-    try {
-      const res = await apiFetch<{ order: OrderDetail; message: string }>(
-        `/api/orders/${orderId}/einvoice`,
-        { method: 'POST' }
-      );
-      setNotice(res.message);
-      setTimeout(() => setNotice(''), 4000);
+      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ workflow_status: nextStatus }),
+      });
+      if (selectedOrder?.id === id) setSelectedOrder(res.order);
       void loadOrders();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không thể phát hành HĐĐT.');
-    } finally {
-      setIssuingId(null);
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi cập nhật trạng thái.');
     }
+  }
+
+  async function handleSaveNote() {
+    if (!selectedOrder) return;
+    try {
+      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${selectedOrder.id}/notes`, {
+        method: 'PATCH',
+        body: JSON.stringify({ notes: noteDraft }),
+      });
+      setSelectedOrder(res.order);
+      setMsg('Đã lưu ghi chú đơn hàng.');
+      setTimeout(() => setMsg(''), 2500);
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi lưu ghi chú.');
+    }
+  }
+
+  async function handleIssueEinvoice(id: string) {
+    try {
+      const res = await apiFetch<{ order: OrderDetail; message: string }>(
+        `/api/orders/${id}/einvoice`,
+        { method: 'POST' }
+      );
+      if (selectedOrder?.id === id) setSelectedOrder(res.order);
+      setMsg(res.message);
+      void loadOrders();
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi xuất HĐĐT.');
+    }
+  }
+
+  function openReturnModal(order: OrderDetail) {
+    const initial: Record<string, number> = {};
+    for (const it of order.items) {
+      const key = `${it.product_id}::${it.unit_id ?? ''}`;
+      const returned = order.returned_quantities[key] ?? 0;
+      const remain = Math.max(0, it.quantity - returned);
+      if (remain > 0) initial[it.id] = 0;
+    }
+    setReturnQtys(initial);
+    setReturnNotes('');
+    setReturnModalOrder(order);
   }
 
   async function submitReturn() {
-    if (!returnTarget) return;
+    if (!returnModalOrder) return;
     const items = Object.entries(returnQtys)
       .filter(([, qty]) => qty > 0)
       .map(([order_item_id, quantity]) => ({ order_item_id, quantity }));
     if (items.length === 0) {
-      setError('Vui lòng nhập số lượng trả cho ít nhất 1 sản phẩm.');
+      setMsg('Vui lòng nhập số lượng trả cho ít nhất 1 mặt hàng.');
       return;
     }
-
-    setReturning(true);
-    setError('');
     try {
-      const res = await apiFetch<{ order: OrderDetail }>(`/api/orders/${returnTarget.id}/return`, {
-        method: 'POST',
-        body: JSON.stringify({
-          items,
-          refund_method: refundMethod,
-          notes: returnNotes,
-        }),
-      });
-      setReturnTarget(null);
+      const res = await apiFetch<{ order: OrderDetail; message: string }>(
+        `/api/orders/${returnModalOrder.id}/return`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ items, refund_method: refundMethod, notes: returnNotes }),
+        }
+      );
+      setReturnModalOrder(null);
+      setSelectedOrder(null);
       setPrintOrder(res.order);
+      setMsg(res.message);
       void loadOrders();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không thể lập phiếu trả hàng.');
-    } finally {
-      setReturning(false);
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi tạo phiếu trả hàng.');
     }
   }
 
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Đơn hàng & Ca làm việc</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Tra cứu hóa đơn, in lại phiếu K80/K58, xử lý trả hàng và đối soát ca thu ngân.
-          </p>
+  function handleExportExcel() {
+    exportRowsToExcel(
+      orders.map((o) => ({
+        'Mã phiếu': o.order_code,
+        'Ngày bán': formatVnDate(o.created_at, true),
+        'Loại': o.order_type === 'return' ? 'Trả hàng' : 'Bán hàng',
+        'Khách hàng': o.customer_name || 'Khách lẻ',
+        'Thu ngân': o.cashier_name || '',
+        'Trạng thái': WORKFLOW_LABELS[o.workflow_status ?? 'completed']?.label ?? 'Hoàn thành',
+        'Tổng tiền': o.total_amount,
+        'Nợ': o.debt_amount,
+        'HĐĐT': o.einvoice_number || '',
+      })),
+      `don-hang-${from}-${to}.xlsx`,
+      'DonHang'
+    );
+  }
+
+  // ===== 2-COLUMN ORDER DETAIL VIEW (Suno #/order/edit/{id}) =====
+  if (selectedOrder) {
+    const wf = WORKFLOW_LABELS[selectedOrder.workflow_status ?? 'completed'] ?? WORKFLOW_LABELS.completed;
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5e5e5]">
+          <h3 className="suno-page-title">
+            Đơn hàng » <span className="font-semibold">{selectedOrder.order_code}</span>{' '}
+            <span className={`${wf.cls} ml-2`}>{wf.label}</span>
+          </h3>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedOrder.order_type === 'sale' && selectedOrder.status !== 'cancelled' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openReturnModal(selectedOrder)}
+                  className="suno-btn suno-btn-warning"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Trả hàng
+                </button>
+                {selectedOrder.einvoice_status === 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleIssueEinvoice(selectedOrder.id)}
+                    className="suno-btn suno-btn-success"
+                  >
+                    <FileCheck className="w-3.5 h-3.5" /> Xuất HĐĐT
+                  </button>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate('/pos')}
+              className="suno-btn suno-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" /> Tạo đơn hàng
+            </button>
+            <button
+              type="button"
+              onClick={() => setPrintOrder(selectedOrder)}
+              className="suno-btn suno-btn-primary"
+            >
+              <Printer className="w-3.5 h-3.5" /> In đơn hàng
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedOrder(null)}
+              className="suno-btn suno-btn-default"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Trở về
+            </button>
+          </div>
         </div>
 
-        <div className="flex gap-2">
-          <button
-            onClick={() => setTab('orders')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-              tab === 'orders'
-                ? 'bg-[#0088ff] text-white'
-                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-            }`}
+        {msg && (
+          <div className="p-2 bg-[#dff0d8] border border-[#d6e9c6] text-[#3c763d] text-[13px] rounded-[2px]">
+            {msg}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+          {/* Left 65% items table */}
+          <div className="lg:col-span-8 suno-table-wrap">
+            <table className="suno-table">
+              <thead>
+                <tr>
+                  <th className="w-10 text-center">STT</th>
+                  <th>Mã hàng hóa</th>
+                  <th>Tên hàng hóa</th>
+                  <th className="text-center">Số lượng</th>
+                  <th className="text-right">Giá bán</th>
+                  <th className="text-right">Thành tiền</th>
+                </tr>
+              </thead>
+              <tbody>
+                {selectedOrder.items.map((it, idx) => (
+                  <tr key={it.id}>
+                    <td className="text-center">{idx + 1}</td>
+                    <td>{it.product_sku || '—'}</td>
+                    <td>
+                      <div className="font-medium">{it.product_name}</div>
+                      <div className="text-[11.5px] text-[#777]">ĐVT: {it.unit_name}</div>
+                    </td>
+                    <td className="text-center font-semibold">{it.quantity}</td>
+                    <td className="text-right">{formatMoney(it.unit_price)}</td>
+                    <td className="text-right font-bold">{formatMoney(it.line_total)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Right 35% Order Info + Payment */}
+          <div className="lg:col-span-4 space-y-3">
+            <div className="suno-widget">
+              <div className="suno-widget-header suno-widget-header-flat text-[14px] font-semibold text-[#555]">
+                TT đơn hàng
+              </div>
+              <div className="p-3 space-y-2 text-[13px]">
+                <div className="flex justify-between">
+                  <span className="text-[#707070]">Mã phiếu:</span>
+                  <strong>{selectedOrder.order_code}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#707070]">Khách hàng:</span>
+                  <strong>{selectedOrder.customer_name || 'Khách lẻ'}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#707070]">Ngày bán:</span>
+                  <span>{formatVnDate(selectedOrder.created_at, true)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#707070]">Người bán:</span>
+                  <span>{selectedOrder.cashier_name || '—'}</span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-[#707070]">Trạng thái:</span>
+                  <select
+                    value={selectedOrder.workflow_status ?? 'completed'}
+                    onChange={(e) => void handleUpdateStatus(selectedOrder.id, e.target.value)}
+                    className="suno-select suno-select-sm"
+                  >
+                    <option value="draft">Lưu tạm</option>
+                    <option value="ordered">Đã đặt</option>
+                    <option value="confirmed">Xác nhận</option>
+                    <option value="shipping">Giao hàng</option>
+                    <option value="completed">Hoàn thành</option>
+                    <option value="cancelled">Đã hủy</option>
+                  </select>
+                </div>
+                {selectedOrder.einvoice_number && (
+                  <div className="flex justify-between text-[#3c763d]">
+                    <span>Số HĐĐT:</span>
+                    <strong>{selectedOrder.einvoice_number}</strong>
+                  </div>
+                )}
+                <div className="pt-2 border-t border-[#eee]">
+                  <label className="block text-[12px] text-[#707070] mb-1">Ghi chú</label>
+                  <textarea
+                    rows={2}
+                    value={noteDraft}
+                    onChange={(e) => setNoteDraft(e.target.value)}
+                    className="w-full border border-[#d5d5d5] rounded-[3px] p-2 text-[12.5px] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveNote()}
+                    className="suno-btn suno-btn-primary suno-btn-sm mt-1"
+                  >
+                    Thêm ghi chú
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="suno-widget">
+              <div className="suno-widget-header suno-widget-header-flat text-[14px] font-semibold text-[#555]">
+                Thông tin thanh toán
+              </div>
+              <div className="p-3 space-y-2 text-[13px]">
+                <div className="flex justify-between">
+                  <span>Tiền hàng:</span>
+                  <strong>{formatMoney(selectedOrder.subtotal)}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span>Giảm giá:</span>
+                  <span className="text-[#d15b47]">
+                    {formatMoney(selectedOrder.discount_amount + selectedOrder.points_discount)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Thuế VAT:</span>
+                  <span>{formatMoney(selectedOrder.vat_amount)}</span>
+                </div>
+                <div className="flex justify-between text-[15px] font-bold border-t pt-2">
+                  <span>Tổng tiền:</span>
+                  <span className="text-[#0b87c9]">{formatMoney(selectedOrder.total_amount)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Tiền mặt:</span>
+                  <span>{formatMoney(selectedOrder.paid_cash - selectedOrder.change_amount)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Chuyển khoản:</span>
+                  <span>{formatMoney(selectedOrder.paid_transfer)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Thẻ:</span>
+                  <span>{formatMoney(selectedOrder.paid_card)}</span>
+                </div>
+                <div className="flex justify-between border-t pt-1.5 font-semibold">
+                  <span>Còn lại (Nợ):</span>
+                  <span className={selectedOrder.debt_amount > 0 ? 'text-[#d15b47]' : 'text-[#3c763d]'}>
+                    {formatMoney(selectedOrder.debt_amount)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {returnModalOrder && (
+          <SunoModal
+            title={`Trả hàng từ đơn ${returnModalOrder.order_code}`}
+            onClose={() => setReturnModalOrder(null)}
+            maxWidth="max-w-2xl"
+            footer={
+              <>
+                <button type="button" onClick={() => setReturnModalOrder(null)} className="suno-btn suno-btn-default">
+                  Đóng
+                </button>
+                <button type="button" onClick={() => void submitReturn()} className="suno-btn suno-btn-warning">
+                  Xác nhận trả hàng
+                </button>
+              </>
+            }
           >
-            <ReceiptText className="w-4 h-4" />
-            Đơn hàng
+            <div className="space-y-3">
+              <table className="suno-table">
+                <thead>
+                  <tr>
+                    <th>Hàng hóa</th>
+                    <th className="text-center">Đã mua</th>
+                    <th className="text-center">Đã trả</th>
+                    <th className="text-center w-24">SL trả</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {returnModalOrder.items.map((it) => {
+                    const key = `${it.product_id}::${it.unit_id ?? ''}`;
+                    const ret = returnModalOrder.returned_quantities[key] ?? 0;
+                    const maxRet = Math.max(0, it.quantity - ret);
+                    return (
+                      <tr key={it.id}>
+                        <td>{it.product_name} ({it.unit_name})</td>
+                        <td className="text-center">{it.quantity}</td>
+                        <td className="text-center">{ret}</td>
+                        <td className="text-center">
+                          <input
+                            type="number"
+                            min={0}
+                            max={maxRet}
+                            value={returnQtys[it.id] ?? 0}
+                            onChange={(e) =>
+                              setReturnQtys((prev) => ({
+                                ...prev,
+                                [it.id]: Math.min(maxRet, Math.max(0, Number(e.target.value) || 0)),
+                              }))
+                            }
+                            className="suno-input suno-input-sm w-20 text-center"
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <div className="flex flex-wrap gap-3 items-center text-[13px]">
+                <label className="font-semibold">Hoàn tiền bằng:</label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="radio" checked={refundMethod === 'cash'} onChange={() => setRefundMethod('cash')} /> Tiền mặt
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="radio" checked={refundMethod === 'transfer'} onChange={() => setRefundMethod('transfer')} /> Chuyển khoản
+                </label>
+              </div>
+              <input
+                type="text"
+                value={returnNotes}
+                onChange={(e) => setReturnNotes(e.target.value)}
+                placeholder="Lý do trả hàng..."
+                className="suno-input w-full"
+              />
+            </div>
+          </SunoModal>
+        )}
+
+        {printOrder && (
+          <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
+        )}
+      </div>
+    );
+  }
+
+  // ===== ORDERS LIST VIEW (Suno #/order) =====
+  return (
+    <div className="space-y-3">
+      {/* Top header row */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5e5e5]">
+        <div className="flex flex-wrap items-center gap-4">
+          <h3 className="suno-page-title">Đơn hàng</h3>
+          <div className="flex items-center gap-3 text-[13px]">
+            {[
+              { id: 'all' as const, label: 'Tất cả' },
+              { id: 'pos' as const, label: 'POS' },
+              { id: 'online' as const, label: 'Đặt hàng' },
+            ].map((r) => (
+              <label key={r.id} className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name="orderChannel"
+                  checked={channel === r.id}
+                  onChange={() => {
+                    setChannel(r.id);
+                    setPage(1);
+                  }}
+                />
+                <span>{r.label}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => navigate('/pos')}
+            className="suno-btn suno-btn-primary"
+          >
+            <ShoppingCart className="w-3.5 h-3.5" /> Đặt hàng
           </button>
           <button
-            onClick={() => setTab('shifts')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-              tab === 'shifts'
-                ? 'bg-[#0088ff] text-white'
-                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-            }`}
+            type="button"
+            onClick={() => navigate('/pos')}
+            className="suno-btn suno-btn-primary"
           >
-            <Clock className="w-4 h-4" />
-            Lịch sử ca
+            <Monitor className="w-3.5 h-3.5" /> Bán hàng
+          </button>
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            className="suno-btn suno-btn-success"
+          >
+            <Download className="w-3.5 h-3.5" /> Xuất excel
           </button>
         </div>
       </div>
 
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-          {error}
+      {/* Filter toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-[260px]">
+          <input
+            type="text"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void loadOrders()}
+            placeholder="Nhập mã đơn hoặc mã/họ tên/SĐT khách hàng và enter"
+            className="suno-input flex-1 min-w-[230px] max-w-[360px]"
+          />
+          <select
+            value={orderFilter}
+            onChange={(e) => {
+              setOrderFilter(e.target.value as typeof orderFilter);
+              setPage(1);
+            }}
+            className="suno-select"
+          >
+            <option value="all">Đơn hàng</option>
+            <option value="deleted">Đơn hàng đã xóa</option>
+            <option value="debt">Đơn hàng còn nợ</option>
+            <option value="supplier_return">Đơn xuất trả NCC</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => {
+              setPage(1);
+              void loadOrders();
+            }}
+            className="suno-btn suno-btn-primary"
+          >
+            <Search className="w-3.5 h-3.5" /> Tìm kiếm
+          </button>
         </div>
-      )}
-      {notice && (
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-700 font-medium">
-          {notice}
+
+        <SunoDateRangeBar
+          from={from}
+          to={to}
+          onChange={(nf, nt) => {
+            setFrom(nf);
+            setTo(nt);
+            setPage(1);
+          }}
+        />
+      </div>
+
+      {msg && (
+        <div className="p-2 bg-[#fcf8e3] border border-[#faebcc] text-[#8a6d3b] text-[13px] rounded-[2px]">
+          {msg}
         </div>
       )}
 
-      {tab === 'orders' ? (
-        <>
-          <div className="grid sm:grid-cols-3 gap-4">
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Tổng đơn bán</div>
-              <div className="text-xl font-bold text-slate-900 mt-1">
-                {summary.sale_count} đơn • {formatVnd(summary.total_sales)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Đơn trả hàng</div>
-              <div className="text-xl font-bold text-red-600 mt-1">
-                {summary.return_count} đơn • {formatVnd(summary.total_returns)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Doanh thu thuần</div>
-              <div className="text-xl font-bold text-emerald-700 mt-1">
-                {formatVnd(summary.total_sales - summary.total_returns)}
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col md:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Tìm mã đơn, tên khách hoặc SĐT..."
-                className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-              />
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { k: 'today', l: 'Hôm nay' },
-                  { k: 'week', l: '7 ngày' },
-                  { k: 'month', l: 'Tháng này' },
-                  { k: 'all', l: 'Tất cả' },
-                ] as { k: DatePreset; l: string }[]
-              ).map((p) => (
-                <button
-                  key={p.k}
-                  onClick={() => setPreset(p.k)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                    preset === p.k
-                      ? 'bg-[#0088ff] text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
+      {/* Table */}
+      <div className="suno-table-wrap">
+        <table className="suno-table">
+          <thead>
+            <tr>
+              <th className="w-8 text-center" />
+              <th className="w-8 text-center">
+                <input type="checkbox" />
+              </th>
+              <th>Mã phiếu</th>
+              <th>Ngày bán</th>
+              <th>Khách hàng/NCC</th>
+              <th>
+                <select
+                  value={cashierId}
+                  onChange={(e) => {
+                    setCashierId(e.target.value);
+                    setPage(1);
+                  }}
+                  className="suno-select suno-select-sm font-normal max-w-[130px]"
                 >
-                  {p.l}
-                </button>
-              ))}
-            </div>
-            <select
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value as 'all' | 'sale' | 'return')}
-              className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-            >
-              <option value="all">Tất cả loại đơn</option>
-              <option value="sale">Hóa đơn bán</option>
-              <option value="return">Phiếu trả hàng</option>
-            </select>
-          </div>
-
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Mã đơn</th>
-                    <th className="px-4 py-3 font-semibold">Thời gian</th>
-                    <th className="px-4 py-3 font-semibold">Khách hàng</th>
-                    <th className="px-4 py-3 font-semibold">Thu ngân</th>
-                    <th className="px-4 py-3 font-semibold text-right">Tổng tiền</th>
-                    <th className="px-4 py-3 font-semibold">Trạng thái</th>
-                    <th className="px-4 py-3 font-semibold">HĐĐT</th>
-                    <th className="px-4 py-3 font-semibold text-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {loading ? (
+                  <option value="">Thu ngân</option>
+                  {staff.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.full_name}
+                    </option>
+                  ))}
+                </select>
+              </th>
+              <th>Cửa hàng</th>
+              <th>
+                <select
+                  value={workflowFilter}
+                  onChange={(e) => {
+                    setWorkflowFilter(e.target.value);
+                    setPage(1);
+                  }}
+                  className="suno-select suno-select-sm font-normal max-w-[130px]"
+                >
+                  <option value="">Trạng thái</option>
+                  <option value="draft">Lưu tạm</option>
+                  <option value="ordered">Đã đặt</option>
+                  <option value="confirmed">Xác nhận</option>
+                  <option value="shipping">Giao hàng</option>
+                  <option value="completed">Hoàn thành</option>
+                  <option value="cancelled">Đã hủy</option>
+                </select>
+              </th>
+              <th className="text-right">Tổng tiền</th>
+              <th className="text-right">Nợ</th>
+              <th className="text-center">HĐĐT</th>
+              <th className="w-24 text-center" />
+            </tr>
+          </thead>
+          <tbody>
+            {loading && orders.length === 0 ? (
+              <tr>
+                <td colSpan={12} className="text-center py-8 text-[#888]">
+                  Đang tải danh sách đơn hàng...
+                </td>
+              </tr>
+            ) : orders.length === 0 ? (
+              <tr>
+                <td colSpan={12} className="text-center py-8 text-[#888]">
+                  Không tìm thấy đơn hàng nào trong khoảng thời gian đã chọn.
+                </td>
+              </tr>
+            ) : (
+              orders.map((o) => {
+                const isExp = expandedId === o.id;
+                const wf =
+                  o.status === 'cancelled'
+                    ? WORKFLOW_LABELS.cancelled
+                    : WORKFLOW_LABELS[o.workflow_status ?? 'completed'] ?? WORKFLOW_LABELS.completed;
+                return (
+                  <Fragment key={o.id}>
                     <tr>
-                      <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
-                        Đang tải đơn hàng...
-                      </td>
-                    </tr>
-                  ) : orders.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
-                        Không có đơn hàng nào trong khoảng thời gian này.
-                      </td>
-                    </tr>
-                  ) : (
-                    orders.map((o) => (
-                      <tr key={o.id} className="hover:bg-slate-50/80">
-                        <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">
-                          {o.order_code}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          {formatDateTime(o.created_at)}
-                        </td>
-                        <td className="px-4 py-3 text-slate-700">
-                          {o.customer_name || <span className="text-slate-400">Khách lẻ</span>}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600 text-xs">{o.cashier_name}</td>
-                        <td
-                          className={`px-4 py-3 text-right font-bold ${
-                            o.order_type === 'return' ? 'text-red-600' : 'text-slate-900'
-                          }`}
+                      <td className="text-center">
+                        <button
+                          type="button"
+                          onClick={() => void toggleExpand(o.id)}
+                          className="w-5 h-5 rounded-full bg-[#428bca] text-white inline-flex items-center justify-center cursor-pointer"
+                          title="Xem chi tiết đơn hàng"
                         >
-                          {o.order_type === 'return' ? '-' : ''}
-                          {formatVnd(o.total_amount)}
-                        </td>
-                        <td className="px-4 py-3">
-                          {o.order_type === 'return' ? (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium">
-                              Trả hàng
-                            </span>
-                          ) : o.status === 'refunded' ? (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 font-medium">
-                              Đã hoàn toàn bộ
-                            </span>
-                          ) : (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
-                              Hoàn thành
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-xs">
-                          {o.order_type === 'sale' ? (
-                            o.einvoice_status === 'issued' || o.einvoice_status === 'issued_sandbox' ? (
-                              <div>
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold">
-                                  <FileCheck2 className="w-3 h-3" />
-                                  #{o.einvoice_number}
-                                  {o.einvoice_status === 'issued_sandbox' ? ' (Test)' : ''}
-                                </span>
-                                {o.einvoice_cqt_code && (
-                                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                                    {o.einvoice_cqt_code}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <button
-                                onClick={() => handleIssueEinvoice(o.id)}
-                                disabled={issuingId === o.id}
-                                className="px-2 py-1 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-[#0070d6] font-semibold cursor-pointer disabled:opacity-50"
-                              >
-                                {issuingId === o.id ? 'Đang xuất...' : 'Xuất HĐĐT'}
-                              </button>
-                            )
-                          ) : (
-                            <span className="text-slate-300">—</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
+                          {isExp ? <Minus className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                        </button>
+                      </td>
+                      <td className="text-center">
+                        <input type="checkbox" />
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => void openDetail(o.id)}
+                          className="text-[#428bca] hover:underline font-medium bg-transparent border-0 p-0 cursor-pointer"
+                        >
+                          {o.order_code}
+                        </button>
+                        {o.order_type === 'return' && (
+                          <span className="ml-1 suno-badge suno-badge-red">Trả</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap">{formatVnDate(o.created_at, true)}</td>
+                      <td className={o.customer_name ? '' : 'text-[#999] italic'}>
+                        {o.customer_name || '(chưa nhập)'}
+                      </td>
+                      <td>{o.cashier_name || '—'}</td>
+                      <td className="text-[#666]">{store?.store_name ?? 'CN01'}</td>
+                      <td>
+                        <span className={wf.cls}>{wf.label}</span>
+                      </td>
+                      <td className="text-right font-bold">{formatMoney(o.total_amount)}</td>
+                      <td className={`text-right ${o.debt_amount > 0 ? 'text-[#d15b47] font-semibold' : ''}`}>
+                        {formatMoney(o.debt_amount)}
+                      </td>
+                      <td className="text-center text-[11.5px]">
+                        {o.einvoice_number ? (
+                          <span className="text-[#3c763d] font-semibold">{o.einvoice_number}</span>
+                        ) : (
+                          <span className="text-[#bbb]">—</span>
+                        )}
+                      </td>
+                      <td className="text-center">
+                        <div className="inline-flex items-center gap-2">
                           <button
-                            onClick={() => openPrint(o.id)}
-                            title="In lại hóa đơn"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            type="button"
+                            onClick={() => void openDetail(o.id)}
+                            className="text-[#428bca] hover:opacity-75 cursor-pointer"
+                            title="Sao chép / Xem"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePrint(o.id)}
+                            className="text-[#428bca] hover:opacity-75 cursor-pointer"
+                            title="In đơn hàng"
                           >
                             <Printer className="w-3.5 h-3.5" />
-                            In
                           </button>
-                          {o.order_type === 'sale' && o.status !== 'refunded' && (
-                            <button
-                              onClick={() => openReturn(o.id)}
-                              title="Trả hàng / Hoàn tiền"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              Trả
-                            </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (confirm(`Đánh dấu hủy đơn ${o.order_code}?`)) {
+                                void handleUpdateStatus(o.id, 'cancelled');
+                              }
+                            }}
+                            className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
+                            title="Hủy đơn"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    {isExp && (
+                      <tr className="bg-[#f5f9fc]">
+                        <td colSpan={12} className="p-3">
+                          {expandedDetail && expandedDetail.id === o.id ? (
+                            <div className="space-y-2">
+                              <div className="font-semibold text-[#2b7dbc]">
+                                Chi tiết mặt hàng ({expandedDetail.items.length} dòng)
+                              </div>
+                              <table className="suno-table bg-white">
+                                <thead>
+                                  <tr>
+                                    <th>Mã</th>
+                                    <th>Tên hàng</th>
+                                    <th className="text-center">SL</th>
+                                    <th className="text-right">Đơn giá</th>
+                                    <th className="text-right">Thành tiền</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {expandedDetail.items.map((it) => (
+                                    <tr key={it.id}>
+                                      <td>{it.product_sku}</td>
+                                      <td>{it.product_name} ({it.unit_name})</td>
+                                      <td className="text-center">{it.quantity}</td>
+                                      <td className="text-right">{formatMoney(it.unit_price)}</td>
+                                      <td className="text-right font-bold">{formatMoney(it.line_total)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : (
+                            <div className="text-[#888]">Đang tải chi tiết...</div>
                           )}
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    )}
+                  </Fragment>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Footer summary & pagination bar */}
+      <SunoPaginationFooter
+        page={page}
+        limit={limit}
+        total={total}
+        onPageChange={setPage}
+        onLimitChange={(l) => {
+          setLimit(l);
+          setPage(1);
+        }}
+        left={
+          <>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowQtyPop((v) => !v);
+                  setShowMoneyPop(false);
+                }}
+                className="inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer"
+              >
+                <span>Số lượng hóa đơn:</span>
+                <strong className="text-[#d15b47]">{formatMoney(total)}</strong>
+                <ChevronDown className="w-3.5 h-3.5 text-[#f0ad4e]" />
+              </button>
+              {showQtyPop && (
+                <div className="absolute left-0 bottom-7 w-56 bg-white border border-[#999] shadow-lg rounded-[2px] p-2.5 z-30 text-[12px] space-y-1">
+                  <div className="font-bold border-b pb-1">Phân loại đơn</div>
+                  <div className="flex justify-between"><span>Bán hàng:</span><strong>{summary.sale_count}</strong></div>
+                  <div className="flex justify-between"><span>Khách trả hàng:</span><strong>{summary.return_count}</strong></div>
+                  <div className="flex justify-between"><span>POS Hoàn thành:</span><strong>{summary.breakdown?.['pos:completed'] ?? 0}</strong></div>
+                  <div className="flex justify-between"><span>Đặt hàng online:</span><strong>{summary.breakdown?.['online:ordered'] ?? 0}</strong></div>
+                </div>
+              )}
             </div>
-          </div>
-        </>
-      ) : (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-                <tr>
-                  <th className="px-4 py-3 font-semibold">Thu ngân</th>
-                  <th className="px-4 py-3 font-semibold">Mở ca</th>
-                  <th className="px-4 py-3 font-semibold">Đóng ca</th>
-                  <th className="px-4 py-3 font-semibold text-right">Đầu ca</th>
-                  <th className="px-4 py-3 font-semibold text-right">Doanh thu</th>
-                  <th className="px-4 py-3 font-semibold text-right">Lý thuyết</th>
-                  <th className="px-4 py-3 font-semibold text-right">Thực đếm</th>
-                  <th className="px-4 py-3 font-semibold text-right">Chênh lệch</th>
-                  <th className="px-4 py-3 font-semibold">Trạng thái</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {loading ? (
-                  <tr>
-                    <td colSpan={9} className="px-4 py-10 text-center text-slate-400">
-                      Đang tải lịch sử ca...
-                    </td>
-                  </tr>
-                ) : shifts.length === 0 ? (
-                  <tr>
-                    <td colSpan={9} className="px-4 py-10 text-center text-slate-400">
-                      Chưa có ca làm việc nào.
-                    </td>
-                  </tr>
-                ) : (
-                  shifts.map((s) => (
-                    <tr key={s.id} className="hover:bg-slate-50/80">
-                      <td className="px-4 py-3 font-semibold text-slate-900">{s.user_name}</td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {formatDateTime(s.opened_at)}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {s.closed_at ? formatDateTime(s.closed_at) : '—'}
-                      </td>
-                      <td className="px-4 py-3 text-right">{formatVnd(s.opening_cash)}</td>
-                      <td className="px-4 py-3 text-right font-semibold text-[#0070d6]">
-                        {formatVnd(s.total_sales)}
-                      </td>
-                      <td className="px-4 py-3 text-right">{formatVnd(s.expected_cash)}</td>
-                      <td className="px-4 py-3 text-right">
-                        {s.actual_cash !== null ? formatVnd(s.actual_cash) : '—'}
-                      </td>
-                      <td
-                        className={`px-4 py-3 text-right font-bold ${
-                          s.cash_diff === null
-                            ? 'text-slate-400'
-                            : s.cash_diff === 0
-                            ? 'text-emerald-700'
-                            : 'text-red-600'
-                        }`}
-                      >
-                        {s.cash_diff === null ? '—' : formatVnd(s.cash_diff)}
-                      </td>
-                      <td className="px-4 py-3">
-                        {s.status === 'open' ? (
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">
-                            Đang mở
-                          </span>
-                        ) : (
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
-                            Đã chốt
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoneyPop((v) => !v);
+                  setShowQtyPop(false);
+                }}
+                className="inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer"
+              >
+                <span>Tổng tiền:</span>
+                <strong className="text-[#d15b47]">{formatMoney(summary.total_sales)}</strong>
+                <ChevronDown className="w-3.5 h-3.5 text-[#f0ad4e]" />
+              </button>
+              {showMoneyPop && (
+                <div className="absolute left-0 bottom-7 w-56 bg-white border border-[#999] shadow-lg rounded-[2px] p-2.5 z-30 text-[12px] space-y-1">
+                  <div className="flex justify-between"><span>Thu bán hàng:</span><strong>{formatMoney(summary.total_sales)}</strong></div>
+                  <div className="flex justify-between"><span>Hoàn trả hàng:</span><strong className="text-[#d15b47]">-{formatMoney(summary.total_returns)}</strong></div>
+                </div>
+              )}
+            </div>
+
+            <div>
+              Nợ: <strong className="text-[#d15b47]">{formatMoney(summary.total_debt)}</strong>
+            </div>
+          </>
+        }
+      />
 
       {printOrder && (
         <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
-      )}
-
-      {/* Return Modal */}
-      {returnTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                Trả hàng từ hóa đơn {returnTarget.order_code}
-              </h3>
-              <button
-                onClick={() => setReturnTarget(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="p-6 overflow-y-auto flex-1 space-y-4">
-              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <table className="w-full text-sm">
-                  <thead className="bg-slate-50 text-xs text-slate-600">
-                    <tr>
-                      <th className="px-3 py-2 text-left">Sản phẩm</th>
-                      <th className="px-3 py-2 text-center">Đã mua</th>
-                      <th className="px-3 py-2 text-center">Đã trả</th>
-                      <th className="px-3 py-2 text-center w-24">SL trả</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {returnTarget.items.map((it) => {
-                      const key = `${it.product_id}::${it.unit_id ?? ''}`;
-                      const returned = returnTarget.returned_quantities[key] ?? 0;
-                      const maxReturn = Math.max(0, Number((it.quantity - returned).toFixed(4)));
-                      return (
-                        <tr key={it.id}>
-                          <td className="px-3 py-2.5">
-                            <div className="font-medium text-slate-900">
-                              {it.product_name} ({it.unit_name})
-                            </div>
-                            <div className="text-xs text-slate-500">
-                              {formatVnd(it.unit_price)} / {it.unit_name}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5 text-center">{it.quantity}</td>
-                          <td className="px-3 py-2.5 text-center text-slate-500">{returned}</td>
-                          <td className="px-3 py-2.5 text-center">
-                            <input
-                              type="number"
-                              min={0}
-                              max={maxReturn}
-                              step="any"
-                              disabled={maxReturn === 0}
-                              value={returnQtys[it.id] ?? 0}
-                              onChange={(e) =>
-                                setReturnQtys((prev) => ({
-                                  ...prev,
-                                  [it.id]: Math.min(maxReturn, Math.max(0, Number(e.target.value) || 0)),
-                                }))
-                              }
-                              className="w-20 text-center px-2 py-1 rounded border border-slate-300 text-sm disabled:bg-slate-100"
-                            />
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="grid sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-1">
-                    Phương thức hoàn tiền
-                  </label>
-                  <select
-                    value={refundMethod}
-                    onChange={(e) => setRefundMethod(e.target.value as 'cash' | 'transfer')}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                  >
-                    <option value="cash">Tiền mặt (trừ két ca)</option>
-                    <option value="transfer">Chuyển khoản</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-1">
-                    Lý do trả hàng
-                  </label>
-                  <input
-                    type="text"
-                    value={returnNotes}
-                    onChange={(e) => setReturnNotes(e.target.value)}
-                    placeholder="VD: Khách đổi loại khác..."
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-                  />
-                </div>
-              </div>
-            </div>
-            <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2">
-              <button
-                onClick={() => setReturnTarget(null)}
-                className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                disabled={returning}
-                onClick={submitReturn}
-                className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {returning ? 'Đang xử lý...' : 'Xác nhận trả hàng & hoàn tiền'}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

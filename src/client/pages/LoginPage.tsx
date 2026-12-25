@@ -4,6 +4,7 @@ import type { AuthMeResponse } from '../../shared/types';
 import { APP_NAME, APP_VERSION } from '../../shared/version';
 import { ApiError, apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { SunoLogo } from '../components/SunoUI';
 
 export default function LoginPage() {
   const { setSession } = useAuth();
@@ -31,76 +32,86 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-[#141c2b] to-[#0a2540] flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl p-8">
-        <div className="flex flex-col items-center text-center mb-8">
-          <div className="w-14 h-14 rounded-2xl bg-[#0088ff] text-white flex items-center justify-center text-2xl font-extrabold shadow-lg shadow-blue-500/30 mb-4">
-            S
-          </div>
-          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">{APP_NAME}</h1>
-          <p className="text-sm text-slate-500 mt-1">Hệ thống quản lý siêu thị mini</p>
-        </div>
+    <div className="min-h-screen bg-[#f2f2f2] flex flex-col">
+      <div className="h-[52px] bg-[#0b87c9] px-6 flex items-center justify-between shadow-sm">
+        <SunoLogo />
+        <span className="text-white/90 text-[13px]">Phần mềm quản lý bán hàng siêu đơn giản</span>
+      </div>
 
-        {error && (
-          <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-            {error}
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1.5">
-              Tên đăng nhập
-            </label>
-            <input
-              type="text"
-              autoFocus
-              autoComplete="username"
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Nhập tên đăng nhập"
-              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-            />
+      <div className="flex-1 flex items-center justify-center p-4">
+        <div className="w-full max-w-[400px] bg-white border border-[#ccc] rounded-[3px] shadow-md overflow-hidden">
+          <div className="bg-[#f7f7f7] border-b border-[#e5e5e5] px-5 py-3.5 text-center">
+            <h1 className="text-[18px] font-semibold text-[#0b87c9] m-0">
+              Đăng nhập hệ thống
+            </h1>
+            <p className="text-[12.5px] text-[#707070] mt-0.5 mb-0">
+              {APP_NAME} v{APP_VERSION}
+            </p>
           </div>
 
-          <div>
-            <label className="block text-sm font-medium text-slate-700 mb-1.5">
-              Mật khẩu
-            </label>
-            <div className="relative">
-              <input
-                type={showPw ? 'text' : 'password'}
-                autoComplete="current-password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Nhập mật khẩu"
-                className="w-full px-3.5 py-2.5 pr-10 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-              />
+          <div className="p-6">
+            {error && (
+              <div className="mb-4 p-2.5 bg-[#f2dede] border border-[#ebccd1] text-[#a94442] text-[13px] rounded-[2px]">
+                {error}
+              </div>
+            )}
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label className="block text-[13px] font-semibold text-[#555] mb-1">
+                  Tên đăng nhập
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  autoComplete="username"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="Nhập tên đăng nhập"
+                  className="suno-input w-full"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[13px] font-semibold text-[#555] mb-1">
+                  Mật khẩu
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPw ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Nhập mật khẩu"
+                    className="suno-input w-full pr-9"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#888] hover:text-[#333] cursor-pointer"
+                    tabIndex={-1}
+                  >
+                    {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
               <button
-                type="button"
-                onClick={() => setShowPw((v) => !v)}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                tabIndex={-1}
+                type="submit"
+                disabled={submitting}
+                className="suno-btn suno-btn-primary w-full h-[38px] text-[14px] font-semibold"
               >
-                {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                <LogIn className="w-4 h-4" />
+                {submitting ? 'Đang đăng nhập...' : 'Đăng nhập'}
               </button>
-            </div>
+            </form>
           </div>
 
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#0088ff] hover:bg-[#0070d6] disabled:opacity-60 text-white font-semibold text-sm shadow-lg shadow-blue-500/25 transition cursor-pointer mt-2"
-          >
-            <LogIn className="w-4 h-4" />
-            {submitting ? 'Đang đăng nhập...' : 'Đăng nhập'}
-          </button>
-        </form>
-
-        <div className="mt-8 pt-4 border-t border-slate-100 text-center text-xs text-slate-400">
-          {APP_NAME} v{APP_VERSION} • Cloudflare Workers + D1
+          <div className="bg-[#eff3f8] border-t border-[#e5e5e5] px-5 py-2.5 text-center text-[12px] text-[#707070]">
+            {APP_NAME} v{APP_VERSION} • Cloudflare Workers + D1
+          </div>
         </div>
       </div>
     </div>

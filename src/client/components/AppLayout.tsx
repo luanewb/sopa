@@ -1,62 +1,58 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
-  LayoutDashboard,
+  Monitor,
+  Gauge,
   ShoppingCart,
-  Package,
-  Warehouse,
-  ReceiptText,
+  Barcode,
   Users,
   Truck,
-  Wallet,
-  BarChart3,
-  UserCog,
+  ClipboardList,
+  Gift,
+  BarChart2,
+  FileText,
+  DollarSign,
   Settings,
-  LogOut,
   Menu,
   X,
+  ChevronDown,
   KeyRound,
-  Store,
-  Tag,
+  LogOut,
+  HelpCircle,
 } from 'lucide-react';
 import { ROLE_LABELS, type UserRole } from '../../shared/types';
 import { APP_NAME, APP_VERSION } from '../../shared/version';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
+import { SunoLogo, SunoModal } from './SunoUI';
 
 interface NavItem {
   to: string;
   label: string;
-  icon: typeof LayoutDashboard;
+  icon: typeof Gauge;
   roles: UserRole[];
-  badge?: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: 'Tổng quan', icon: LayoutDashboard, roles: ['admin', 'warehouse', 'cashier'] },
-  { to: '/pos', label: 'Bán hàng (POS)', icon: ShoppingCart, roles: ['admin', 'cashier'] },
-  { to: '/orders', label: 'Đơn hàng', icon: ReceiptText, roles: ['admin', 'cashier'] },
-  { to: '/products', label: 'Hàng hóa', icon: Package, roles: ['admin', 'warehouse'] },
-  { to: '/inventory', label: 'Kho & Lô/HSD', icon: Warehouse, roles: ['admin', 'warehouse'] },
+  { to: '/', label: 'Tổng quan', icon: Gauge, roles: ['admin', 'warehouse', 'cashier'] },
+  { to: '/orders', label: 'Đơn hàng', icon: ShoppingCart, roles: ['admin', 'cashier'] },
+  { to: '/products', label: 'Hàng hóa', icon: Barcode, roles: ['admin', 'warehouse'] },
   { to: '/customers', label: 'Khách hàng', icon: Users, roles: ['admin', 'cashier'] },
-  { to: '/suppliers', label: 'Nhà cung cấp', icon: Truck, roles: ['admin', 'warehouse'] },
-  { to: '/promotions', label: 'Khuyến mãi', icon: Tag, roles: ['admin'] },
-  { to: '/cashbook', label: 'Sổ quỹ & Phí', icon: Wallet, roles: ['admin'] },
-  { to: '/reports', label: 'Báo cáo & Thuế', icon: BarChart3, roles: ['admin'] },
-  { to: '/users', label: 'Nhân viên', icon: UserCog, roles: ['admin'] },
-  { to: '/settings', label: 'Cài đặt', icon: Settings, roles: ['admin'] },
+  { to: '/purchases', label: 'Nhập kho', icon: Truck, roles: ['admin', 'warehouse'] },
+  { to: '/stock', label: 'Tồn kho', icon: ClipboardList, roles: ['admin', 'warehouse'] },
+  { to: '/promotions', label: 'Khuyến mãi', icon: Gift, roles: ['admin'] },
+  { to: '/revenue', label: 'Doanh số', icon: BarChart2, roles: ['admin'] },
+  { to: '/payment', label: 'Thu chi', icon: FileText, roles: ['admin'] },
+  { to: '/profit', label: 'Lợi nhuận', icon: DollarSign, roles: ['admin'] },
+  { to: '/settings', label: 'Thiết lập', icon: Settings, roles: ['admin'] },
 ];
-
-const ROLE_BADGE_CLASSES: Record<UserRole, string> = {
-  admin: 'bg-blue-100 text-blue-700',
-  warehouse: 'bg-amber-100 text-amber-800',
-  cashier: 'bg-emerald-100 text-emerald-700',
-};
 
 export default function AppLayout({ children }: { children: ReactNode }) {
   const { user, store, logout } = useAuth();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -68,6 +64,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   if (!user) return null;
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(user.role));
+  const canPos = user.role === 'admin' || user.role === 'cashier';
 
   async function handleLogout() {
     await logout();
@@ -110,29 +107,31 @@ export default function AppLayout({ children }: { children: ReactNode }) {
     }
   }
 
-  const renderSidebarContent = () => (
-    <div className="flex flex-col h-full bg-[#141c2b] text-slate-200">
-      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-800">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 rounded-lg bg-[#0088ff] text-white flex items-center justify-center font-extrabold text-base shrink-0">
-            S
+  const renderSidebar = () => (
+    <div className="flex flex-col h-full bg-[#f2f2f2] border-r border-[#cccccc]">
+      {/* Orange POS - Bán hàng CTA button */}
+      <div className="px-3 py-2 bg-[#f2f2f2] border-b border-[#e5e5e5]">
+        {canPos ? (
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarOpen(false);
+              navigate('/pos');
+            }}
+            className="w-full h-[34px] rounded-[3px] bg-[#ffb752] hover:bg-[#e59729] text-white font-bold text-[13.5px] flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+          >
+            <Monitor className="w-4 h-4" />
+            <span>POS - Bán hàng</span>
+          </button>
+        ) : (
+          <div className="h-[34px] flex items-center justify-center text-[12px] text-[#707070] font-semibold">
+            QUẢN LÝ KHO
           </div>
-          <div className="min-w-0">
-            <div className="font-bold text-white text-sm leading-tight truncate">{APP_NAME}</div>
-            <div className="text-[11px] text-slate-400 truncate">
-              {store?.store_name ?? 'Siêu thị Mini'}
-            </div>
-          </div>
-        </div>
-        <button
-          onClick={() => setSidebarOpen(false)}
-          className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
-        >
-          <X className="w-5 h-5" />
-        </button>
+        )}
       </div>
 
-      <nav className="flex-1 overflow-y-auto p-3 space-y-1">
+      {/* Exact 11 Suno menu items */}
+      <nav className="flex-1 overflow-y-auto bg-[#f8f8f8]">
         {visibleNav.map((item) => {
           const Icon = item.icon;
           return (
@@ -141,203 +140,293 @@ export default function AppLayout({ children }: { children: ReactNode }) {
               to={item.to}
               end={item.to === '/'}
               onClick={() => setSidebarOpen(false)}
-              className={({ isActive }) =>
-                `flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
-                  isActive
-                    ? 'bg-[#0088ff] text-white shadow-sm'
-                    : 'text-slate-300 hover:bg-[#1f2a3f] hover:text-white'
-                }`
-              }
+              className={({ isActive }) => `suno-nav-item ${isActive ? 'active' : ''}`}
             >
-              <span className="flex items-center gap-3 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </span>
-              {item.badge && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/80 text-slate-300 shrink-0">
-                  {item.badge}
-                </span>
-              )}
+              <Icon className="w-[16px] h-[16px] shrink-0" />
+              <span className="truncate">{item.label}</span>
             </NavLink>
           );
         })}
       </nav>
 
-      <div className="p-3 border-t border-slate-800 text-xs text-slate-500 flex items-center justify-between">
-        <span>Phiên bản v{APP_VERSION}</span>
-        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-medium">
-          Online
-        </span>
+      {/* Bottom Suno-style info card */}
+      <div className="p-2 bg-[#f2f2f2] border-t border-[#e0e0e0]">
+        <div className="bg-[#2b7dbc] text-white rounded-[2px] px-2.5 py-2 text-center">
+          <div className="text-[#ffb752] font-bold text-[12px]">{APP_NAME}</div>
+          <div className="text-[11px] opacity-95">Phiên bản v{APP_VERSION} • Online</div>
+        </div>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50">
-      {/* Desktop sidebar */}
-      <aside className="hidden lg:block w-60 shrink-0 sticky top-0 h-screen">
-        {renderSidebarContent()}
-      </aside>
-
-      {/* Mobile drawer */}
-      {sidebarOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-slate-900/60"
-            onClick={() => setSidebarOpen(false)}
-          />
-          <aside className="relative w-64 max-w-[80vw] h-full z-10 shadow-2xl">
-            {renderSidebarContent()}
-          </aside>
+    <div className="min-h-screen flex flex-col bg-white">
+      {/* Top Navbar — exact Suno 45px #0b87c9 */}
+      <header className="h-[45px] bg-[#0b87c9] text-white px-3 flex items-center justify-between gap-2 sticky top-0 z-40 shrink-0 shadow-xs">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            className="lg:hidden p-1 text-white/90 hover:text-white cursor-pointer"
+            aria-label="Mở menu"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="flex items-center cursor-pointer bg-transparent border-0 p-0"
+          >
+            <SunoLogo />
+          </button>
         </div>
-      )}
 
-      {/* Main area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              onClick={() => setSidebarOpen(true)}
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 hover:bg-slate-100"
-              aria-label="Mở menu"
+        {/* Center utility links matching Suno */}
+        <div className="hidden md:flex items-center gap-2.5 text-[12.5px] text-white/95">
+          <button
+            type="button"
+            onClick={() => setHelpOpen(true)}
+            className="hover:underline cursor-pointer bg-transparent border-0 text-white"
+          >
+            Hỗ trợ
+          </button>
+          <span className="opacity-50">|</span>
+          <span>Phiên bản v{APP_VERSION}</span>
+          <span className="opacity-50">|</span>
+          <span>
+            Hotline:{' '}
+            <strong className="text-[#ffb752] font-bold">
+              {store?.phone || '0901.899.221'}
+            </strong>
+          </span>
+        </div>
+
+        {/* Right store selector + user dropdown */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="hidden sm:flex items-center gap-1.5 text-[12.5px]">
+            <span className="text-white/90">Cửa hàng</span>
+            <select
+              value={store?.store_code || 'CN01'}
+              onChange={() => {}}
+              aria-label="Cửa hàng"
+              className="h-[28px] px-2 rounded-[2px] bg-white text-[#393939] text-[12px] font-medium border-0 outline-none max-w-[165px]"
             >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 text-slate-700 min-w-0">
-              <Store className="w-4 h-4 text-[#0088ff] shrink-0 hidden sm:block" />
-              <span className="font-semibold text-sm sm:text-base truncate">
+              <option value={store?.store_code || 'CN01'}>
                 {store?.store_name ?? 'Siêu thị Mini SOPA'}
-              </span>
-              {store?.paper_size && (
-                <span className="hidden md:inline-block text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">
-                  In {store.paper_size}
+              </option>
+            </select>
+          </div>
+
+          <div className="relative border-l border-white/25 pl-2">
+            <button
+              type="button"
+              onClick={() => setUserMenuOpen((v) => !v)}
+              className="flex items-center gap-1 text-[12px] leading-tight text-white hover:opacity-95 cursor-pointer bg-transparent border-0 text-left"
+            >
+              <span>
+                <span className="block opacity-90 text-[11px]">Xin chào,</span>
+                <span className="font-semibold flex items-center gap-0.5">
+                  <span className="max-w-[110px] truncate">{user.full_name}</span>
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                 </span>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <div className="text-right hidden sm:block">
-              <div className="text-sm font-semibold text-slate-900 leading-tight">
-                {user.full_name}
-              </div>
-              <span
-                className={`inline-block text-[11px] font-medium px-2 py-0.5 rounded-full mt-0.5 ${
-                  ROLE_BADGE_CLASSES[user.role]
-                }`}
-              >
-                {ROLE_LABELS[user.role]}
               </span>
-            </div>
-
-            <button
-              onClick={() => {
-                setPwError('');
-                setPwSuccess('');
-                setPwModalOpen(true);
-              }}
-              title="Đổi mật khẩu"
-              className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
-            >
-              <KeyRound className="w-4 h-4" />
             </button>
 
-            <button
-              onClick={handleLogout}
-              title="Đăng xuất"
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              <span className="hidden md:inline">Đăng xuất</span>
-            </button>
+            {userMenuOpen && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setUserMenuOpen(false)} />
+                <div className="absolute right-0 mt-2 w-48 bg-white text-[#393939] border border-[#ccc] rounded-[2px] shadow-lg py-1 z-50">
+                  <div className="px-3 py-1.5 border-b border-[#eee] text-[11.5px] text-[#707070]">
+                    Vai trò: <strong className="text-[#2b7dbc]">{ROLE_LABELS[user.role]}</strong>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      setPwError('');
+                      setPwSuccess('');
+                      setPwModalOpen(true);
+                    }}
+                    className="w-full text-left px-3 py-2 text-[13px] hover:bg-[#428bca] hover:text-white flex items-center gap-2 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Tài khoản / Đổi mật khẩu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      handleLogout();
+                    }}
+                    className="w-full text-left px-3 py-2 text-[13px] hover:bg-[#d15b47] hover:text-white flex items-center gap-2 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Thoát
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-        </header>
+        </div>
+      </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-7xl w-full mx-auto">{children}</main>
+      {/* Body shell: 190px sidebar + main content */}
+      <div className="flex-1 flex min-h-0">
+        <aside className="hidden lg:block w-[190px] shrink-0 sticky top-[45px] h-[calc(100vh-45px)]">
+          {renderSidebar()}
+        </aside>
+
+        {/* Mobile Drawer */}
+        {sidebarOpen && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <div className="fixed inset-0 bg-black/45" onClick={() => setSidebarOpen(false)} />
+            <aside className="relative w-[210px] h-full z-10 shadow-xl flex flex-col">
+              <div className="h-[45px] bg-[#0b87c9] px-3 flex items-center justify-between text-white shrink-0">
+                <SunoLogo compact />
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(false)}
+                  className="text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0">{renderSidebar()}</div>
+            </aside>
+          </div>
+        )}
+
+        <main className="flex-1 min-w-0 bg-white px-4 py-3 overflow-x-hidden">{children}</main>
       </div>
+
+      {/* Help / Shortcuts Modal */}
+      {helpOpen && (
+        <SunoModal
+          title="Hướng dẫn & Phím tắt nhanh SOPA POS"
+          onClose={() => setHelpOpen(false)}
+          footer={
+            <button
+              type="button"
+              onClick={() => setHelpOpen(false)}
+              className="suno-btn suno-btn-primary"
+            >
+              Đóng
+            </button>
+          }
+        >
+          <div className="space-y-3 text-[13px]">
+            <div className="flex items-start gap-2 text-[#2b7dbc] font-semibold">
+              <HelpCircle className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>Phím tắt màn hình POS - Bán hàng:</span>
+            </div>
+            <table className="suno-table">
+              <tbody>
+                <tr>
+                  <td className="font-bold w-28">F2</td>
+                  <td>Tìm kiếm / quét mã vạch sản phẩm (hỗ trợ gợi ý 6 số cuối)</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">F4</td>
+                  <td>Chọn / thêm nhanh khách hàng</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">F7</td>
+                  <td>Áp dụng giảm giá / khuyến mãi / đổi điểm tích lũy</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">F8</td>
+                  <td>Nhập tiền khách đưa / chia thanh toán Tiền mặt - Thẻ - CK (VietQR)</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">F9</td>
+                  <td>Lưu hóa đơn bán hàng</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">F10</td>
+                  <td>Lưu và in hóa đơn (K80 / K58)</td>
+                </tr>
+                <tr>
+                  <td className="font-bold">Ctrl + F9</td>
+                  <td>Tạo đơn đặt hàng online / lưu tạm</td>
+                </tr>
+              </tbody>
+            </table>
+            <p className="text-[#707070] text-[12px]">
+              Tất cả tính năng riêng của SOPA POS (Lô/HSD FEFO, Sổ kế toán TT88, Thuế VAT, VietQR, Import Excel Sapo) đều đã được giữ nguyên 100% trong các tab tương ứng.
+            </p>
+          </div>
+        </SunoModal>
+      )}
 
       {/* Change Password Modal */}
       {pwModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-bold text-slate-900">Đổi mật khẩu</h3>
+        <SunoModal
+          title="Đổi mật khẩu tài khoản"
+          onClose={() => setPwModalOpen(false)}
+          maxWidth="max-w-md"
+        >
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            {pwError && (
+              <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 text-[12.5px] rounded-[2px]">
+                {pwError}
+              </div>
+            )}
+            {pwSuccess && (
+              <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-700 text-[12.5px] rounded-[2px]">
+                {pwSuccess}
+              </div>
+            )}
+            <div>
+              <label className="block font-semibold mb-1">Mật khẩu hiện tại</label>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="suno-input w-full"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Mật khẩu mới</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Tối thiểu 6 ký tự"
+                className="suno-input w-full"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold mb-1">Xác nhận mật khẩu mới</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className="suno-input w-full"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
               <button
+                type="button"
                 onClick={() => setPwModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+                className="suno-btn suno-btn-default"
               >
-                <X className="w-5 h-5" />
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={pwLoading}
+                className="suno-btn suno-btn-primary"
+              >
+                {pwLoading ? 'Đang lưu...' : 'Lưu mật khẩu'}
               </button>
             </div>
-            <form onSubmit={handleChangePassword} className="space-y-4">
-              {pwError && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-                  {pwError}
-                </div>
-              )}
-              {pwSuccess && (
-                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-700">
-                  {pwSuccess}
-                </div>
-              )}
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Mật khẩu hiện tại
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Mật khẩu mới
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Tối thiểu 6 ký tự"
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Xác nhận mật khẩu mới
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setPwModalOpen(false)}
-                  className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={pwLoading}
-                  className="px-4 py-2 rounded-lg text-sm font-semibold bg-[#0088ff] hover:bg-[#0070d6] text-white disabled:opacity-60 cursor-pointer"
-                >
-                  {pwLoading ? 'Đang lưu...' : 'Lưu mật khẩu'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </SunoModal>
       )}
     </div>
   );

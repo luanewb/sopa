@@ -1,478 +1,433 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  BarChart3,
-  Receipt,
-  FileSpreadsheet,
+  BarChart2,
+  DollarSign,
+  RotateCcw,
+  Gift,
   Download,
+  TrendingUp,
+  TrendingDown,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
-  CASHBOOK_CATEGORIES,
   formatVatLabel,
-  type PnlReport,
+  type Category,
+  type ProfitReport,
   type Tt88Report,
   type VatReport,
 } from '../../shared/types';
 import { useAuth } from '../context/AuthContext';
-import { ApiError, apiFetch, formatVnd } from '../lib/api';
-import { exportTt88Workbook, exportVatReportToExcel } from '../lib/excel';
+import { apiFetch } from '../lib/api';
+import {
+  exportRowsToExcel,
+  exportTt88Workbook,
+  exportVatReportToExcel,
+} from '../lib/excel';
+import {
+  formatMoney,
+  monthStartDateInput,
+  SunoDateRangeBar,
+  SunoInfoboxCircle,
+  todayDateInput,
+} from '../components/SunoUI';
 
-function dateKeyOffset(daysOffset: number): string {
-  const vn = new Date(Date.now() + 7 * 3600 * 1000 + daysOffset * 86400 * 1000);
-  return `${vn.getUTCFullYear()}-${String(vn.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    vn.getUTCDate()
-  ).padStart(2, '0')}`;
-}
+type ProfitView = 'time' | 'product' | 'store' | 'pnl' | 'tax';
 
 export default function ReportsPage() {
   const { store } = useAuth();
-  const [tab, setTab] = useState<'pnl' | 'vat' | 'tt88'>('pnl');
-  const today = dateKeyOffset(0);
-  const [from, setFrom] = useState(`${today.slice(0, 7)}-01`);
-  const [to, setTo] = useState(today);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [searchParams] = useSearchParams();
+  const [view, setView] = useState<ProfitView>(
+    searchParams.get('view') === 'tax' ? 'tax' : 'time'
+  );
+  const [granularity, setGranularity] = useState<'day' | 'week' | 'month'>('day');
+  const [categoryId, setCategoryId] = useState('');
+  const [from, setFrom] = useState(monthStartDateInput());
+  const [to, setTo] = useState(todayDateInput());
+  const [showChart, setShowChart] = useState(false);
 
-  const [pnl, setPnl] = useState<PnlReport | null>(null);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [profit, setProfit] = useState<ProfitReport | null>(null);
   const [vat, setVat] = useState<VatReport | null>(null);
   const [tt88, setTt88] = useState<Tt88Report | null>(null);
+  const [taxSubTab, setTaxSubTab] = useState<'vat' | 's1' | 's2' | 's3' | 's6'>('vat');
 
-  const loadReport = useCallback(async () => {
-    setLoading(true);
-    setError('');
+  const loadProfit = useCallback(async () => {
+    if (view === 'tax') return;
+    const qs = new URLSearchParams({ view, granularity, from, to });
+    if (categoryId) qs.set('category_id', categoryId);
     try {
-      const qs = `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
-      if (tab === 'pnl') {
-        setPnl(await apiFetch<PnlReport>(`/api/reports/pnl${qs}`));
-      } else if (tab === 'vat') {
-        setVat(await apiFetch<VatReport>(`/api/reports/vat${qs}`));
-      } else {
-        setTt88(await apiFetch<Tt88Report>(`/api/reports/tt88${qs}`));
-      }
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được báo cáo.');
-    } finally {
-      setLoading(false);
+      const r = await apiFetch<ProfitReport>(`/api/reports/profit?${qs.toString()}`);
+      setProfit(r);
+    } catch {
+      // ignore
     }
-  }, [tab, from, to]);
+  }, [categoryId, from, granularity, to, view]);
+
+  const loadTax = useCallback(async () => {
+    if (view !== 'tax') return;
+    try {
+      const [vRes, tRes] = await Promise.all([
+        apiFetch<VatReport>(`/api/reports/vat?from=${from}&to=${to}`),
+        apiFetch<Tt88Report>(`/api/reports/tt88?from=${from}&to=${to}`),
+      ]);
+      setVat(vRes);
+      setTt88(tRes);
+    } catch {
+      // ignore
+    }
+  }, [from, to, view]);
 
   useEffect(() => {
-    void loadReport();
-  }, [loadReport]);
+    apiFetch<{ categories: Category[] }>('/api/categories').then((r) => setCategories(r.categories)).catch(() => {});
+  }, []);
 
-  function applyPreset(preset: 'today' | 'week' | 'month' | 'prev_month') {
-    if (preset === 'today') {
-      const d = dateKeyOffset(0);
-      setFrom(d);
-      setTo(d);
-    } else if (preset === 'week') {
-      setFrom(dateKeyOffset(-6));
-      setTo(dateKeyOffset(0));
-    } else if (preset === 'month') {
-      const d = dateKeyOffset(0);
-      setFrom(`${d.slice(0, 7)}-01`);
-      setTo(d);
-    } else {
-      const vn = new Date(Date.now() + 7 * 3600 * 1000);
-      const y = vn.getUTCMonth() === 0 ? vn.getUTCFullYear() - 1 : vn.getUTCFullYear();
-      const m = vn.getUTCMonth() === 0 ? 12 : vn.getUTCMonth();
-      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
-      setFrom(`${y}-${String(m).padStart(2, '0')}-01`);
-      setTo(`${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`);
-    }
-  }
+  useEffect(() => {
+    void loadProfit();
+    void loadTax();
+  }, [loadProfit, loadTax]);
 
-  const maxDaily = Math.max(1, ...(pnl?.daily.map((d) => d.revenue) ?? [1]));
+  const kpis = profit?.kpis;
+  const maxVal = Math.max(1, ...(profit?.chart.map((c) => Math.max(c.revenue, c.profit)) ?? [1]));
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Báo cáo Lãi – Lỗ, Thuế VAT & Thông tư 88</h1>
-        <p className="text-sm text-slate-500 mt-0.5">
-          Tổng hợp doanh thu, giá vốn, chi phí, thuế VAT và xuất sổ sách kế toán Hộ kinh doanh.
-        </p>
-      </div>
-
-      {/* Date range bar */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-center justify-between">
-        <div className="flex flex-wrap gap-1.5">
-          <button
-            onClick={() => applyPreset('today')}
-            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-          >
-            Hôm nay
-          </button>
-          <button
-            onClick={() => applyPreset('week')}
-            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-          >
-            7 ngày
-          </button>
-          <button
-            onClick={() => applyPreset('month')}
-            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-          >
-            Tháng này
-          </button>
-          <button
-            onClick={() => applyPreset('prev_month')}
-            className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-          >
-            Tháng trước
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <input
-            type="date"
-            value={from}
-            onChange={(e) => setFrom(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm"
-          />
-          <span className="text-slate-400">→</span>
-          <input
-            type="date"
-            value={to}
-            onChange={(e) => setTo(e.target.value)}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-sm"
-          />
+    <div className="space-y-3">
+      {/* Header Row with 5 inline radios (4 Suno + 1 Tax/TT88) */}
+      <div className="flex flex-wrap items-center gap-4 pb-2 border-b border-[#e5e5e5]">
+        <h3 className="suno-page-title">Lợi nhuận</h3>
+        <div className="flex flex-wrap items-center gap-3 text-[13px]">
+          {[
+            { id: 'time' as const, label: 'Theo thời gian' },
+            { id: 'product' as const, label: 'Theo hàng hóa' },
+            { id: 'store' as const, label: 'Theo cửa hàng' },
+            { id: 'pnl' as const, label: 'Báo cáo lãi lỗ' },
+            { id: 'tax' as const, label: 'Thuế VAT & Sổ TT88' },
+          ].map((r) => (
+            <label key={r.id} className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="radio" checked={view === r.id} onChange={() => setView(r.id)} />
+              <span className={r.id === 'tax' ? 'font-semibold text-[#2b7dbc]' : ''}>{r.label}</span>
+            </label>
+          ))}
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-        {[
-          { k: 'pnl', l: 'Lãi – Lỗ (P&L)', icon: BarChart3 },
-          { k: 'vat', l: 'Thuế VAT', icon: Receipt },
-          { k: 'tt88', l: 'Sổ sách Thông tư 88', icon: FileSpreadsheet },
-        ].map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.k;
-          return (
-            <button
-              key={t.k}
-              onClick={() => setTab(t.k as typeof tab)}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold cursor-pointer ${
-                active
-                  ? 'bg-[#0088ff] text-white shadow-sm'
-                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {t.l}
+      {/* Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {view === 'time' && (
+            <select value={granularity} onChange={(e) => setGranularity(e.target.value as typeof granularity)} className="suno-select">
+              <option value="day">Theo ngày</option>
+              <option value="week">Theo tuần</option>
+              <option value="month">Theo tháng</option>
+            </select>
+          )}
+          {view === 'product' && (
+            <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="suno-select">
+              <option value="">-- Tất cả nhóm hàng --</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          )}
+          <SunoDateRangeBar from={from} to={to} onChange={(nf, nt) => { setFrom(nf); setTo(nt); }} />
+          {['time', 'product', 'store'].includes(view) && (
+            <button type="button" onClick={() => setShowChart((v) => !v)} className="suno-btn suno-btn-primary">
+              <BarChart2 className="w-3.5 h-3.5" /> {showChart ? 'Ẩn biểu đồ' : 'Xem biểu đồ'}
             </button>
-          );
-        })}
+          )}
+        </div>
+
+        <div className="flex gap-1.5">
+          {view === 'tax' ? (
+            <>
+              <button
+                type="button"
+                disabled={!vat}
+                onClick={() => vat && exportVatReportToExcel(vat)}
+                className="suno-btn suno-btn-success"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" /> Xuất Bảng kê VAT
+              </button>
+              <button
+                type="button"
+                disabled={!tt88}
+                onClick={() => tt88 && exportTt88Workbook(tt88, store?.store_name ?? 'SOPA')}
+                className="suno-btn suno-btn-primary"
+              >
+                <Download className="w-3.5 h-3.5" /> Xuất 4 Sổ TT88
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                profit &&
+                exportRowsToExcel(
+                  view === 'pnl'
+                    ? (profit.pnl_rows ?? []).map((r) => ({
+                        'Chỉ tiêu': r.label,
+                        'Kỳ trước': r.previous,
+                        'Kỳ này': r.current,
+                        'Thay đổi (%)': r.change_pct ?? '',
+                      }))
+                    : profit.rows,
+                  `loi-nhuan-${view}-${from}-${to}.xlsx`,
+                  'LoiNhuan'
+                )
+              }
+              className="suno-btn suno-btn-success"
+            >
+              <Download className="w-3.5 h-3.5" /> Xuất excel
+            </button>
+          )}
+        </div>
       </div>
 
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-          {error}
+      {/* Views 1-3: 5 Ace Circular KPI Cards */}
+      {['time', 'product', 'store'].includes(view) && (
+        <>
+          <div className="flex flex-wrap gap-2">
+            <SunoInfoboxCircle circleColor="#e8b110" icon={<BarChart2 className="w-5 h-5" />} value={formatMoney(kpis?.revenue)} label="Doanh thu" />
+            <SunoInfoboxCircle circleColor="#9abc32" icon={<DollarSign className="w-5 h-5" />} value={formatMoney(kpis?.gross_profit)} label="Lãi gộp" />
+            <SunoInfoboxCircle circleColor="#d53f40" icon={<RotateCcw className="w-5 h-5" />} value={formatMoney(kpis?.returns)} label="Tiền trả hàng" />
+            <SunoInfoboxCircle circleColor="#6fb3e0" icon={<DollarSign className="w-5 h-5" />} value={formatMoney(kpis?.cogs)} label="Tiền vốn" />
+            <SunoInfoboxCircle circleColor="#d15b47" icon={<Gift className="w-5 h-5" />} value={formatMoney(kpis?.discounts)} label="Tiền giảm giá" />
+          </div>
+
+          {showChart && profit && profit.chart.length > 0 && (
+            <div className="suno-widget p-3">
+              <div className="flex items-end gap-2 h-[180px] overflow-x-auto pb-5 px-2">
+                {profit.chart.map((pt) => (
+                  <div key={pt.label} className="flex flex-col items-center flex-1 min-w-[40px] h-full justify-end">
+                    <div className="flex items-end gap-0.5">
+                      <div
+                        className="w-3.5 bg-[#0b87c9]"
+                        style={{ height: `${Math.max(2, (pt.revenue / maxVal) * 140)}px` }}
+                        title={`Doanh thu: ${formatMoney(pt.revenue)}`}
+                      />
+                      <div
+                        className="w-3.5 bg-[#9abc32]"
+                        style={{ height: `${Math.max(2, (Math.max(0, pt.profit) / maxVal) * 140)}px` }}
+                        title={`Lãi gộp: ${formatMoney(pt.profit)}`}
+                      />
+                    </div>
+                    <span className="text-[10px] text-[#666] mt-1 whitespace-nowrap">{pt.label}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
+                <tr>
+                  {view === 'product' ? (
+                    <>
+                      <th>Mã hàng hóa</th>
+                      <th>Tên hàng hóa</th>
+                    </>
+                  ) : (
+                    <th>{view === 'time' ? 'Thời gian' : 'Cửa hàng'}</th>
+                  )}
+                  <th className="text-right">SL bán</th>
+                  <th className="text-right">SL trả</th>
+                  <th className="text-right">Giảm giá</th>
+                  <th className="text-right">Doanh thu</th>
+                  <th className="text-right">Trả hàng</th>
+                  <th className="text-right">Vốn</th>
+                  <th className="text-right">Lãi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(profit?.rows ?? []).length === 0 ? (
+                  <tr><td colSpan={9} className="text-center py-8 text-[#999]">Không có dữ liệu lợi nhuận.</td></tr>
+                ) : (
+                  profit!.rows.map((r, i) => (
+                    <tr key={i}>
+                      {view === 'product' ? (
+                        <>
+                          <td>{r.product_sku}</td>
+                          <td className="font-medium">{r.product_name}</td>
+                        </>
+                      ) : (
+                        <td className="font-semibold text-[#428bca]">{r.label}</td>
+                      )}
+                      <td className="text-right">{r.qty_sold}</td>
+                      <td className="text-right">{r.qty_returned}</td>
+                      <td className="text-right">{formatMoney(Number(r.discount))}</td>
+                      <td className="text-right">{formatMoney(Number(r.revenue))}</td>
+                      <td className="text-right text-[#d15b47]">{formatMoney(Number(r.returns))}</td>
+                      <td className="text-right">{formatMoney(Number(r.cogs))}</td>
+                      <td className={`text-right font-bold ${Number(r.profit) < 0 ? 'text-[#d15b47]' : 'text-[#3c763d]'}`}>
+                        {formatMoney(Number(r.profit))}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {/* View 4: Exact 13-Row Suno Comparative P&L */}
+      {view === 'pnl' && profit && (
+        <div className="suno-table-wrap">
+          <table className="suno-table">
+            <thead>
+              <tr>
+                <th>Chỉ tiêu</th>
+                <th className="text-right">Kỳ trước ({profit.prev_from} → {profit.prev_to})</th>
+                <th className="text-right">Kỳ này ({profit.from} → {profit.to})</th>
+                <th className="text-right w-36">Thay đổi (%)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(profit.pnl_rows ?? []).map((r) => (
+                <tr key={r.code} className={r.is_bold ? 'bg-[#f5f9fc] font-bold' : ''}>
+                  <td>{r.label}</td>
+                  <td className="text-right">
+                    {r.is_percent ? `${r.previous}%` : formatMoney(r.previous)}
+                  </td>
+                  <td className="text-right">
+                    {r.is_percent ? `${r.current}%` : formatMoney(r.current)}
+                  </td>
+                  <td className="text-right">
+                    {r.change_pct === null ? (
+                      <span className="text-[#999]">—</span>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center gap-1 font-semibold ${
+                          r.change_pct > 0 ? 'text-[#3c763d]' : r.change_pct < 0 ? 'text-[#d15b47]' : 'text-[#777]'
+                        }`}
+                      >
+                        {r.change_pct > 0 && <TrendingUp className="w-3.5 h-3.5" />}
+                        {r.change_pct < 0 && <TrendingDown className="w-3.5 h-3.5" />}
+                        {r.change_pct}%
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
-      {loading ? (
-        <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-slate-400">
-          Đang tổng hợp báo cáo...
-        </div>
-      ) : tab === 'pnl' && pnl ? (
-        <div className="space-y-5">
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Doanh thu thuần</div>
-              <div className="text-xl font-bold text-[#0070d6] mt-1">{formatVnd(pnl.net_revenue)}</div>
-              <div className="text-xs text-slate-400 mt-0.5">{pnl.order_count} đơn bán</div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Giá vốn hàng bán</div>
-              <div className="text-xl font-bold text-slate-800 mt-1">{formatVnd(pnl.cogs)}</div>
-              <div className="text-xs text-slate-400 mt-0.5">
-                Lãi gộp: {formatVnd(pnl.gross_profit)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Chi phí & Xuất hủy</div>
-              <div className="text-xl font-bold text-red-600 mt-1">
-                {formatVnd(pnl.operating_expenses + pnl.disposal_loss)}
-              </div>
-              <div className="text-xs text-slate-400 mt-0.5">
-                Hao hụt hủy: {formatVnd(pnl.disposal_loss)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-medium text-slate-500">Lợi nhuận ròng thực tế</div>
-              <div
-                className={`text-xl font-extrabold mt-1 ${
-                  pnl.net_profit >= 0 ? 'text-emerald-700' : 'text-red-600'
-                }`}
+      {/* View 5: Thuế VAT & 4 Sổ kế toán TT88 (Preserved 100%) */}
+      {view === 'tax' && (
+        <div className="space-y-3">
+          <div className="suno-tabs">
+            {[
+              { id: 'vat' as const, label: 'Bảng kê Thuế VAT' },
+              { id: 's1' as const, label: 'S1-HKD Doanh thu' },
+              { id: 's2' as const, label: 'S2-HKD Tồn kho' },
+              { id: 's3' as const, label: 'S3-HKD Chi phí' },
+              { id: 's6' as const, label: 'S6-HKD Quỹ tiền mặt' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTaxSubTab(t.id)}
+                className={`suno-tab ${taxSubTab === t.id ? 'active' : ''}`}
               >
-                {formatVnd(pnl.net_profit)}
-              </div>
-              <div className="text-xs text-slate-400 mt-0.5">
-                Biên lãi ròng:{' '}
-                {pnl.net_revenue > 0
-                  ? `${((pnl.net_profit / pnl.net_revenue) * 100).toFixed(1)}%`
-                  : '0%'}
-              </div>
-            </div>
+                {t.label}
+              </button>
+            ))}
           </div>
 
-          <div className="grid lg:grid-cols-3 gap-5">
-            <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 p-5">
-              <h3 className="text-sm font-bold text-slate-900 mb-4">Biểu đồ doanh thu theo ngày</h3>
-              {pnl.daily.length === 0 ? (
-                <p className="text-sm text-slate-400 py-8 text-center">Chưa có doanh thu trong kỳ.</p>
-              ) : (
-                <div className="flex items-end gap-2 h-48 overflow-x-auto pb-2">
-                  {pnl.daily.map((d) => {
-                    const pct = Math.max(4, Math.round((Math.max(0, d.revenue) / maxDaily) * 100));
-                    return (
-                      <div
-                        key={d.date}
-                        className="flex-1 min-w-[34px] flex flex-col items-center gap-1 h-full justify-end"
-                        title={`${d.date}: ${formatVnd(d.revenue)} (${d.orders} đơn)`}
-                      >
-                        <div className="text-[10px] font-semibold text-slate-600 whitespace-nowrap">
-                          {d.revenue >= 1000000
-                            ? `${(d.revenue / 1000000).toFixed(1)}tr`
-                            : d.revenue >= 1000
-                            ? `${Math.round(d.revenue / 1000)}k`
-                            : d.revenue}
-                        </div>
-                        <div
-                          className="w-full bg-[#0088ff] rounded-t-md transition-all"
-                          style={{ height: `${pct}%` }}
-                        />
-                        <div className="text-[10px] text-slate-500 font-mono">
-                          {d.date.slice(8)}/{d.date.slice(5, 7)}
-                        </div>
-                      </div>
-                    );
-                  })}
+          {taxSubTab === 'vat' && vat && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="suno-widget">
+                <div className="suno-widget-header suno-widget-header-flat text-[14px] font-semibold">
+                  VAT Đầu ra: {formatMoney(vat.total_output_vat)} đ
                 </div>
-              )}
+                <table className="suno-table">
+                  <thead><tr><th>Thuế suất</th><th className="text-right">Doanh thu</th><th className="text-right">Tiền thuế</th></tr></thead>
+                  <tbody>
+                    {vat.output_by_rate.map((r) => (
+                      <tr key={r.vat_rate}>
+                        <td>{formatVatLabel(r.vat_rate)}</td>
+                        <td className="text-right">{formatMoney(r.taxable_amount)}</td>
+                        <td className="text-right font-bold">{formatMoney(r.vat_amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="suno-widget">
+                <div className="suno-widget-header suno-widget-header-flat text-[14px] font-semibold">
+                  VAT Đầu vào: {formatMoney(vat.total_input_vat)} đ (Phải nộp: {formatMoney(vat.net_vat_payable)} đ)
+                </div>
+                <table className="suno-table">
+                  <thead><tr><th>Thuế suất</th><th className="text-right">Giá trị mua</th><th className="text-right">Tiền thuế</th></tr></thead>
+                  <tbody>
+                    {vat.input_by_rate.map((r) => (
+                      <tr key={r.vat_rate}>
+                        <td>{formatVatLabel(r.vat_rate)}</td>
+                        <td className="text-right">{formatMoney(r.taxable_amount)}</td>
+                        <td className="text-right font-bold">{formatMoney(r.vat_amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
+          )}
 
-            <div className="bg-white rounded-xl border border-slate-200 p-5">
-              <h3 className="text-sm font-bold text-slate-900 mb-3">Bóc tách chi phí vận hành</h3>
-              {pnl.expense_breakdown.length === 0 ? (
-                <p className="text-sm text-slate-400 py-4">Không có chi phí trong kỳ.</p>
-              ) : (
-                <div className="space-y-2.5 text-sm">
-                  {pnl.expense_breakdown.map((e) => (
-                    <div key={e.category} className="flex justify-between gap-2 pb-2 border-b border-slate-100">
-                      <span className="text-slate-600">
-                        {CASHBOOK_CATEGORIES[e.category] ?? e.category}
-                      </span>
-                      <span className="font-bold text-red-600">{formatVnd(e.amount)}</span>
-                    </div>
+          {taxSubTab === 's1' && tt88 && (
+            <div className="suno-table-wrap">
+              <table className="suno-table">
+                <thead><tr><th>Ngày</th><th>Số CT</th><th>Diễn giải</th><th className="text-right">Doanh thu</th><th className="text-right">VAT</th></tr></thead>
+                <tbody>
+                  {tt88.s1_revenue.map((r, i) => (
+                    <tr key={i}><td>{r.tx_date}</td><td>{r.order_code}</td><td>{r.description}</td><td className="text-right font-bold">{formatMoney(r.revenue)}</td><td className="text-right">{formatMoney(r.vat_amount)}</td></tr>
                   ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 font-bold text-sm text-slate-900">
-              Top 10 sản phẩm bán chạy trong kỳ
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 text-xs text-slate-600 uppercase">
-                  <tr>
-                    <th className="px-4 py-2.5 text-left">#</th>
-                    <th className="px-4 py-2.5 text-left">Sản phẩm</th>
-                    <th className="px-4 py-2.5 text-right">SL bán (ĐV gốc)</th>
-                    <th className="px-4 py-2.5 text-right">Doanh thu</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {pnl.top_products.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
-                        Chưa có dữ liệu bán hàng.
-                      </td>
-                    </tr>
-                  ) : (
-                    pnl.top_products.map((p, idx) => (
-                      <tr key={p.product_sku}>
-                        <td className="px-4 py-2.5 font-mono text-slate-400">{idx + 1}</td>
-                        <td className="px-4 py-2.5 font-semibold text-slate-900">
-                          {p.product_name}{' '}
-                          <span className="text-xs font-mono text-slate-400 font-normal">
-                            ({p.product_sku})
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right">{p.qty_sold}</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-[#0070d6]">
-                          {formatVnd(p.revenue)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
                 </tbody>
               </table>
             </div>
-          </div>
-        </div>
-      ) : tab === 'vat' && vat ? (
-        <div className="space-y-5">
-          <div className="flex justify-end">
-            <button
-              onClick={() => exportVatReportToExcel(vat)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              Xuất Excel Bảng kê VAT
-            </button>
-          </div>
+          )}
 
-          <div className="grid sm:grid-cols-3 gap-4">
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs text-slate-500">Tổng VAT đầu ra (bán hàng)</div>
-              <div className="text-xl font-bold text-[#0070d6] mt-1">
-                {formatVnd(vat.total_output_vat)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs text-slate-500">Tổng VAT đầu vào (nhập hàng)</div>
-              <div className="text-xl font-bold text-emerald-700 mt-1">
-                {formatVnd(vat.total_input_vat)}
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs text-slate-500">
-                {vat.net_vat_payable >= 0 ? 'VAT dự kiến phải nộp' : 'VAT còn được khấu trừ'}
-              </div>
-              <div
-                className={`text-xl font-extrabold mt-1 ${
-                  vat.net_vat_payable >= 0 ? 'text-red-600' : 'text-emerald-700'
-                }`}
-              >
-                {formatVnd(Math.abs(vat.net_vat_payable))}
-              </div>
-            </div>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-5">
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 font-bold text-sm text-slate-900">
-                Thuế VAT đầu ra theo mức thuế suất
-              </div>
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 text-xs text-slate-600">
-                  <tr>
-                    <th className="px-4 py-2 text-left">Thuế suất</th>
-                    <th className="px-4 py-2 text-right">Doanh số</th>
-                    <th className="px-4 py-2 text-right">Tiền thuế</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {vat.output_by_rate.length === 0 ? (
-                    <tr>
-                      <td colSpan={3} className="px-4 py-6 text-center text-slate-400">
-                        Chưa phát sinh VAT đầu ra.
-                      </td>
-                    </tr>
-                  ) : (
-                    vat.output_by_rate.map((r) => (
-                      <tr key={r.vat_rate}>
-                        <td className="px-4 py-2.5 font-semibold">{formatVatLabel(r.vat_rate)}</td>
-                        <td className="px-4 py-2.5 text-right">{formatVnd(r.taxable_amount)}</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-[#0070d6]">
-                          {formatVnd(r.vat_amount)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
+          {taxSubTab === 's2' && tt88 && (
+            <div className="suno-table-wrap">
+              <table className="suno-table">
+                <thead><tr><th>Mã</th><th>Tên hàng</th><th className="text-right">Đầu kỳ</th><th className="text-right">Nhập</th><th className="text-right">Xuất</th><th className="text-right">Cuối kỳ</th><th className="text-right">Giá trị</th></tr></thead>
+                <tbody>
+                  {tt88.s2_inventory.map((r, i) => (
+                    <tr key={i}><td>{r.sku}</td><td>{r.name}</td><td className="text-right">{r.opening_qty}</td><td className="text-right">{r.in_qty}</td><td className="text-right">{r.out_qty}</td><td className="text-right font-bold">{r.closing_qty}</td><td className="text-right">{formatMoney(r.closing_value)}</td></tr>
+                  ))}
                 </tbody>
               </table>
             </div>
+          )}
 
-            <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 font-bold text-sm text-slate-900">
-                Thuế VAT đầu vào theo mức thuế suất
-              </div>
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 text-xs text-slate-600">
-                  <tr>
-                    <th className="px-4 py-2 text-left">Thuế suất</th>
-                    <th className="px-4 py-2 text-right">Tiền hàng</th>
-                    <th className="px-4 py-2 text-right">Tiền thuế</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {vat.input_by_rate.length === 0 ? (
-                    <tr>
-                      <td colSpan={3} className="px-4 py-6 text-center text-slate-400">
-                        Chưa phát sinh VAT đầu vào.
-                      </td>
-                    </tr>
-                  ) : (
-                    vat.input_by_rate.map((r) => (
-                      <tr key={r.vat_rate}>
-                        <td className="px-4 py-2.5 font-semibold">{formatVatLabel(r.vat_rate)}</td>
-                        <td className="px-4 py-2.5 text-right">{formatVnd(r.taxable_amount)}</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-emerald-700">
-                          {formatVnd(r.vat_amount)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
+          {taxSubTab === 's3' && tt88 && (
+            <div className="suno-table-wrap">
+              <table className="suno-table">
+                <thead><tr><th>Ngày</th><th>Số phiếu</th><th>Nội dung</th><th className="text-right">Số tiền</th></tr></thead>
+                <tbody>
+                  {tt88.s3_expenses.map((r, i) => (
+                    <tr key={i}><td>{r.tx_date}</td><td>{r.tx_code}</td><td>{r.description}</td><td className="text-right font-bold text-[#d15b47]">{formatMoney(r.amount)}</td></tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-          </div>
-        </div>
-      ) : tab === 'tt88' && tt88 ? (
-        <div className="space-y-5">
-          <div className="bg-blue-50 border border-blue-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <h3 className="font-bold text-blue-900">
-                Trọn bộ 4 sổ kế toán Hộ kinh doanh (Thông tư 88/2021/TT-BTC)
-              </h3>
-              <p className="text-sm text-blue-800 mt-0.5">
-                File Excel gồm 4 sheet chuẩn: <strong>S1-HKD</strong> (Doanh thu),{' '}
-                <strong>S2-HKD</strong> (Hàng hóa), <strong>S3-HKD</strong> (Chi phí),{' '}
-                <strong>S6-HKD</strong> (Quỹ tiền mặt) — sẵn sàng gửi kế toán hoặc cơ quan thuế.
-              </p>
-            </div>
-            <button
-              onClick={() => exportTt88Workbook(tt88, store?.store_name ?? 'SOPA')}
-              className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-sm cursor-pointer shrink-0"
-            >
-              <Download className="w-4 h-4" />
-              Xuất Excel TT88
-            </button>
-          </div>
+          )}
 
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-bold text-[#0070d6]">S1-HKD • Doanh thu</div>
-              <div className="text-lg font-bold text-slate-900 mt-1">
-                {tt88.s1_revenue.length} dòng chứng từ
-              </div>
+          {taxSubTab === 's6' && tt88 && (
+            <div className="suno-table-wrap">
+              <table className="suno-table">
+                <thead><tr><th>Ngày</th><th>Số phiếu</th><th>Diễn giải</th><th className="text-right">Thu</th><th className="text-right">Chi</th><th className="text-right">Tồn quỹ</th></tr></thead>
+                <tbody>
+                  <tr className="bg-[#f5f9fc] font-semibold"><td colSpan={5}>Tồn đầu kỳ tiền mặt</td><td className="text-right">{formatMoney(tt88.opening_cash)}</td></tr>
+                  {tt88.s6_cash.map((r, i) => (
+                    <tr key={i}><td>{r.tx_date}</td><td>{r.tx_code}</td><td>{r.description}</td><td className="text-right text-[#3c763d]">{r.income ? formatMoney(r.income) : ''}</td><td className="text-right text-[#d15b47]">{r.expense ? formatMoney(r.expense) : ''}</td><td className="text-right font-bold">{formatMoney(r.balance)}</td></tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-bold text-emerald-700">S2-HKD • Hàng hóa</div>
-              <div className="text-lg font-bold text-slate-900 mt-1">
-                {tt88.s2_inventory.length} mặt hàng
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-bold text-red-600">S3-HKD • Chi phí</div>
-              <div className="text-lg font-bold text-slate-900 mt-1">
-                {tt88.s3_expenses.length} phiếu chi
-              </div>
-            </div>
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <div className="text-xs font-bold text-amber-700">S6-HKD • Quỹ tiền mặt</div>
-              <div className="text-lg font-bold text-slate-900 mt-1">
-                {tt88.s6_cash.length} giao dịch
-              </div>
-            </div>
-          </div>
+          )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

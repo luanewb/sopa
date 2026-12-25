@@ -91,6 +91,10 @@ const productCreateSchema = z.object({
     })
     .default(8),
   min_stock: z.coerce.number().min(0).default(5),
+  max_stock: z.coerce.number().min(0).optional().default(100),
+  allow_negative_stock: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional().default(1),
+  show_on_pos: z.union([z.boolean(), z.number().int().min(0).max(1)]).optional().default(1),
+  image_url: z.string().trim().max(500).optional().default(''),
   track_batch: z.union([z.boolean(), z.number().int().min(0).max(1)]).default(1),
   is_active: z.union([z.boolean(), z.number().int().min(0).max(1)]).default(1),
   notes: z.string().trim().max(500).optional().default(''),
@@ -187,10 +191,22 @@ async function attachUnits(
   }));
 }
 
+productsRoutes.get('/brands', requireAuth, async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT DISTINCT brand FROM products WHERE brand != '' ORDER BY brand COLLATE NOCASE ASC LIMIT 200`
+  ).all<{ brand: string }>();
+  return c.json({ brands: results.map((r) => r.brand) });
+});
+
 productsRoutes.get('/', requireAuth, async (c) => {
   const user = c.get('user');
   const q = (c.req.query('q') ?? '').trim();
   const categoryId = (c.req.query('category_id') ?? '').trim();
+  const brand = (c.req.query('brand') ?? '').trim();
+  const stockFilter = (c.req.query('stock_filter') ?? '').trim();
+  const showOnPos = (c.req.query('show_on_pos') ?? '').trim();
+  const sortBy = (c.req.query('sort_by') ?? '').trim();
+  const sortDir = c.req.query('sort_dir') === 'asc' ? 'ASC' : 'DESC';
   const status = (c.req.query('status') ?? 'active').trim();
   const lowStock = c.req.query('low_stock') === '1';
   const skipCount = c.req.query('skip_count') === '1';
@@ -214,14 +230,54 @@ productsRoutes.get('/', requireAuth, async (c) => {
     baseParams.push(categoryId);
   }
 
-  if (lowStock) {
-    baseWhere.push('p.stock_qty <= p.min_stock');
+  if (brand) {
+    baseWhere.push('p.brand = ?');
+    baseParams.push(brand);
   }
 
+  if (showOnPos === '1') {
+    baseWhere.push('p.show_on_pos = 1');
+  }
+
+  if (lowStock || stockFilter === 'low_stock') {
+    baseWhere.push('p.stock_qty > 0 AND p.stock_qty <= p.min_stock');
+  } else if (stockFilter === 'in_stock') {
+    baseWhere.push('p.stock_qty > 0');
+  } else if (stockFilter === 'out_of_stock') {
+    baseWhere.push('p.stock_qty <= 0');
+  } else if (stockFilter === 'over_stock') {
+    baseWhere.push('p.max_stock > 0 AND p.stock_qty > p.max_stock');
+  } else if (stockFilter === 'no_cost_price') {
+    baseWhere.push('p.cost_price <= 0');
+  } else if (stockFilter === 'no_sell_price') {
+    baseWhere.push(
+      'COALESCE((SELECT MAX(pu.sell_price) FROM product_units pu WHERE pu.product_id = p.id), 0) <= 0'
+    );
+  } else if (stockFilter === 'uncategorized') {
+    baseWhere.push('p.category_id IS NULL');
+  } else if (stockFilter === 'slow_moving') {
+    const cutoff = new Date(Date.now() - 60 * 86400 * 1000).toISOString();
+    baseWhere.push('p.stock_qty > 0 AND (p.last_sold_at IS NULL OR p.last_sold_at < ?) AND p.created_at < ?');
+    baseParams.push(cutoff, cutoff);
+  }
+
+  const orderClause =
+    sortBy === 'name'
+      ? `ORDER BY p.name COLLATE NOCASE ${sortDir}`
+      : sortBy === 'stock'
+      ? `ORDER BY p.stock_qty ${sortDir}, p.name COLLATE NOCASE ASC`
+      : sortBy === 'price'
+      ? `ORDER BY COALESCE((SELECT MIN(pu.sell_price) FROM product_units pu WHERE pu.product_id = p.id), 0) ${sortDir}`
+      : `ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC`;
+
   const selectCols = `p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
-            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
-            p.is_active, p.notes, p.created_at, p.updated_at,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.max_stock,
+            p.allow_negative_stock, p.show_on_pos, p.image_url, p.last_sold_at,
+            p.track_batch, p.is_active, p.notes, p.created_at, p.updated_at,
             p.stock_qty as total_stock`;
+
+  const canUseFastStats =
+    !brand && !stockFilter && !showOnPos && !sortBy && !q;
 
   if (!q) {
     const whereClause = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
@@ -230,7 +286,7 @@ productsRoutes.get('/', requireAuth, async (c) => {
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
        ${whereClause}
-       ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC
+       ${orderClause}
        LIMIT ? OFFSET ?`
     )
       .bind(...baseParams, limit, offset)
@@ -238,17 +294,12 @@ productsRoutes.get('/', requireAuth, async (c) => {
 
     let total = results.length;
     if (!skipCount) {
-      if (status === 'active' && !categoryId && !lowStock) {
+      if (canUseFastStats && status === 'active' && !categoryId && !lowStock) {
         const stats = await c.env.DB.prepare(
           'SELECT active_products_count as total FROM store_stats WHERE id = 1'
         ).first<{ total: number }>();
         total = stats?.total ?? results.length;
-      } else if (status === 'active' && !categoryId && lowStock) {
-        const stats = await c.env.DB.prepare(
-          'SELECT low_stock_products_count as total FROM store_stats WHERE id = 1'
-        ).first<{ total: number }>();
-        total = stats?.total ?? results.length;
-      } else if (status === 'active' && categoryId && categoryId !== '__none__' && !lowStock) {
+      } else if (canUseFastStats && status === 'active' && categoryId && categoryId !== '__none__' && !lowStock) {
         const cat = await c.env.DB.prepare(
           'SELECT product_count as total FROM categories WHERE id = ?'
         )
@@ -573,12 +624,17 @@ productsRoutes.post('/', requireAuth, requireRole('admin', 'warehouse'), async (
   const now = new Date().toISOString();
   const trackBatch = data.track_batch === true || data.track_batch === 1 ? 1 : 0;
   const isActive = data.is_active === true || data.is_active === 1 ? 1 : 0;
+  const allowNegative = data.allow_negative_stock === false || data.allow_negative_stock === 0 ? 0 : 1;
+  const showOnPos = data.show_on_pos === false || data.show_on_pos === 0 ? 0 : 1;
   const categoryId = normalizeNullable(data.category_id);
 
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
-      `INSERT INTO products (id, sku, sku_rev, name, category_id, brand, base_unit, cost_price, vat_rate, min_stock, track_batch, is_active, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO products (
+        id, sku, sku_rev, name, category_id, brand, base_unit, cost_price, vat_rate,
+        min_stock, max_stock, allow_negative_stock, show_on_pos, image_url,
+        track_batch, is_active, notes, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       productId,
       sku,
@@ -590,6 +646,10 @@ productsRoutes.post('/', requireAuth, requireRole('admin', 'warehouse'), async (
       data.cost_price,
       data.vat_rate,
       data.min_stock,
+      data.max_stock ?? 100,
+      allowNegative,
+      showOnPos,
+      data.image_url ?? '',
       trackBatch,
       isActive,
       data.notes,
@@ -760,6 +820,8 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
   const now = new Date().toISOString();
   const trackBatch = data.track_batch === true || data.track_batch === 1 ? 1 : 0;
   const isActive = data.is_active === true || data.is_active === 1 ? 1 : 0;
+  const allowNegative = data.allow_negative_stock === false || data.allow_negative_stock === 0 ? 0 : 1;
+  const showOnPos = data.show_on_pos === false || data.show_on_pos === 0 ? 0 : 1;
   const categoryId = normalizeNullable(data.category_id);
 
   // Clear barcodes on existing units first to avoid UNIQUE swap conflict within same product
@@ -767,7 +829,8 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
     c.env.DB.prepare(
       `UPDATE products
        SET sku = ?, sku_rev = ?, name = ?, category_id = ?, brand = ?, base_unit = ?, cost_price = ?,
-           vat_rate = ?, min_stock = ?, track_batch = ?, is_active = ?, notes = ?, updated_at = ?
+           vat_rate = ?, min_stock = ?, max_stock = ?, allow_negative_stock = ?, show_on_pos = ?,
+           image_url = ?, track_batch = ?, is_active = ?, notes = ?, updated_at = ?
        WHERE id = ?`
     ).bind(
       sku,
@@ -779,6 +842,10 @@ productsRoutes.put('/:id', requireAuth, requireRole('admin', 'warehouse'), async
       data.cost_price,
       data.vat_rate,
       data.min_stock,
+      data.max_stock ?? 100,
+      allowNegative,
+      showOnPos,
+      data.image_url ?? '',
       trackBatch,
       isActive,
       data.notes,

@@ -4,6 +4,7 @@ import type { AuthMeResponse } from '../../shared/types';
 import { APP_NAME, APP_VERSION } from '../../shared/version';
 import { ApiError, apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { SunoLogo } from '../components/SunoUI';
 
 export default function SetupPage() {
   const { setSession } = useAuth();
@@ -55,46 +56,40 @@ export default function SetupPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-[#141c2b] to-[#0a2540] flex items-center justify-center p-4">
-      <div className="w-full max-w-4xl grid md:grid-cols-5 bg-white rounded-2xl shadow-2xl overflow-hidden">
+    <div className="min-h-screen bg-[#f2f2f2] flex items-center justify-center p-4">
+      <div className="w-full max-w-4xl grid md:grid-cols-5 bg-white border border-[#ccc] rounded-[3px] shadow-lg overflow-hidden">
         {/* Left info panel */}
-        <div className="md:col-span-2 bg-[#141c2b] text-white p-8 flex flex-col justify-between">
+        <div className="md:col-span-2 bg-[#0b87c9] text-white p-7 flex flex-col justify-between">
           <div>
-            <div className="flex items-center gap-3 mb-8">
-              <div className="w-11 h-11 rounded-xl bg-[#0088ff] flex items-center justify-center font-bold text-lg shadow-lg shadow-blue-500/30">
-                S
-              </div>
-              <div>
-                <h1 className="text-xl font-bold tracking-tight">{APP_NAME}</h1>
-                <p className="text-xs text-slate-400">Phiên bản v{APP_VERSION}</p>
-              </div>
+            <div className="mb-6">
+              <SunoLogo />
+              <p className="text-[12px] text-white/85 mt-1">Phiên bản v{APP_VERSION}</p>
             </div>
 
-            <h2 className="text-2xl font-bold leading-snug mb-4">
-              Chào mừng bạn đến với {APP_NAME}
+            <h2 className="text-[20px] font-semibold leading-snug mb-3">
+              Chào mừng đến với {APP_NAME}
             </h2>
-            <p className="text-sm text-slate-300 leading-relaxed mb-6">
-              Chỉ mất 1 phút thiết lập thông tin siêu thị và tài khoản Chủ cửa hàng để bắt đầu
-              thay thế hoàn toàn chi phí thuê bao hàng tháng.
+            <p className="text-[13px] text-white/90 leading-relaxed mb-5">
+              Chỉ mất 1 phút thiết lập thông tin siêu thị và tài khoản Chủ cửa hàng để bắt đầu bán hàng.
             </p>
 
-            <div className="space-y-3 text-sm text-slate-300">
+            <div className="space-y-2.5 text-[12.5px] text-white/95">
               {[
-                'Chạy Online 24/7 trên Cloudflare Workers miễn phí',
-                'Dữ liệu riêng tư lưu trữ trong Cloudflare D1 (SQLite)',
-                'Phân quyền rõ ràng: Chủ cửa hàng, Kho, Thu ngân',
-                'Sẵn sàng mở rộng POS, Lô/HSD, VAT & Thông tư 88',
+                'Giao diện chuẩn Suno.vn quen thuộc, dễ dùng',
+                'Giữ trọn tính năng Lô/HSD FEFO, VAT & Sổ TT88',
+                'Phân quyền Chủ cửa hàng, Quản lý kho, Thu ngân',
+                'Chạy Online/Local miễn phí trên Cloudflare D1',
               ].map((item) => (
-                <div key={item} className="flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div key={item} className="flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#ffb752] shrink-0 mt-0.5" />
                   <span>{item}</span>
                 </div>
               ))}
             </div>
           </div>
 
-          <p className="text-xs text-slate-500 mt-8">
-            SOPA POS — Giải pháp quản lý siêu thị mini không phí thuê bao
+          <p className="text-[11.5px] text-white/75 mt-8">
+            {APP_NAME} — Giải pháp quản lý siêu thị mini không phí thuê bao
           </p>
         </div>
 

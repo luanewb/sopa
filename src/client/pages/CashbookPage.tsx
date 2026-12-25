@@ -1,33 +1,50 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Plus,
-  Minus,
-  Wallet,
-  CreditCard,
-  TrendingUp,
-  TrendingDown,
+  Download,
+  Search,
   Trash2,
-  X,
+  Wallet,
+  ArrowDownCircle,
+  ArrowUpCircle,
+  Clock,
 } from 'lucide-react';
 import {
   CASHBOOK_CATEGORIES,
+  type CashbookOverview,
   type CashbookSummary,
   type CashbookTransaction,
 } from '../../shared/types';
-import { ApiError, apiFetch, formatVnd } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
+import { exportRowsToExcel } from '../lib/excel';
+import {
+  formatMoney,
+  monthStartDateInput,
+  SunoDateRangeBar,
+  SunoModal,
+  SunoPaginationFooter,
+  SunoSolidKpi,
+  todayDateInput,
+} from '../components/SunoUI';
 
-function dateKeyOffset(daysOffset: number): string {
-  const vn = new Date(Date.now() + 7 * 3600 * 1000 + daysOffset * 86400 * 1000);
-  return `${vn.getUTCFullYear()}-${String(vn.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    vn.getUTCDate()
-  ).padStart(2, '0')}`;
-}
+type PayTab = 'overview' | 'income' | 'expense' | 'ledger';
 
-const INCOME_CATS = ['thu_khac', 'thu_no_kh'];
-const EXPENSE_CATS = ['dien_nuoc', 'mat_bang', 'luong', 'phi_giao_dich', 'chi_khac'];
+const INCOME_CATS = ['gop_von', 'thu_khac', 'thu_no_kh'];
+const EXPENSE_CATS = ['rut_von', 'chi_khac', 'dien_nuoc', 'mat_bang', 'luong', 'phi_giao_dich', 'chi_phi'];
 
 export default function CashbookPage() {
-  const [transactions, setTransactions] = useState<CashbookTransaction[]>([]);
+  const [tab, setTab] = useState<PayTab>('overview');
+  const [from, setFrom] = useState(monthStartDateInput());
+  const [to, setTo] = useState(todayDateInput());
+  const [q, setQ] = useState('');
+  const [methodFilter, setMethodFilter] = useState('all');
+  const [catFilter, setCatFilter] = useState('');
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
+
+  const [overview, setOverview] = useState<CashbookOverview | null>(null);
+  const [txs, setTxs] = useState<CashbookTransaction[]>([]);
+  const [total, setTotal] = useState(0);
   const [summary, setSummary] = useState<CashbookSummary>({
     total_income: 0,
     total_expense: 0,
@@ -36,417 +53,419 @@ export default function CashbookPage() {
     transfer_balance: 0,
     card_balance: 0,
   });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
 
-  const [preset, setPreset] = useState<'today' | 'week' | 'month' | 'all'>('month');
-  const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all');
-  const [methodFilter, setMethodFilter] = useState<'all' | 'cash' | 'transfer' | 'card'>('all');
+  const [modalType, setModalType] = useState<'income' | 'expense' | 'cost' | null>(null);
+  const [formCat, setFormCat] = useState('thu_khac');
+  const [formMethod, setFormMethod] = useState<'cash' | 'transfer' | 'card'>('cash');
+  const [formDate, setFormDate] = useState(todayDateInput());
+  const [formAmount, setFormAmount] = useState(0);
+  const [formDesc, setFormDesc] = useState('');
+  const [msg, setMsg] = useState('');
 
-  const [modalType, setModalType] = useState<'income' | 'expense' | null>(null);
-  const [category, setCategory] = useState('dien_nuoc');
-  const [amount, setAmount] = useState(0);
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'transfer' | 'card'>('cash');
-  const [txDate, setTxDate] = useState(dateKeyOffset(0));
-  const [description, setDescription] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError('');
+  const loadOverview = useCallback(async () => {
     try {
-      const params = new URLSearchParams();
-      if (preset === 'today') {
-        const d = dateKeyOffset(0);
-        params.set('from', d);
-        params.set('to', d);
-      } else if (preset === 'week') {
-        params.set('from', dateKeyOffset(-6));
-        params.set('to', dateKeyOffset(0));
-      } else if (preset === 'month') {
-        const d = dateKeyOffset(0);
-        params.set('from', `${d.slice(0, 7)}-01`);
-        params.set('to', d);
-      }
-      params.set('type', typeFilter);
-      params.set('method', methodFilter);
-      const res = await apiFetch<{
-        transactions: CashbookTransaction[];
-        summary: CashbookSummary;
-      }>(`/api/cashbook?${params.toString()}`);
-      setTransactions(res.transactions);
-      setSummary(res.summary);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được sổ quỹ.');
-    } finally {
-      setLoading(false);
+      const r = await apiFetch<CashbookOverview>(`/api/cashbook/overview?from=${from}&to=${to}`);
+      setOverview(r);
+    } catch {
+      // ignore
     }
-  }, [preset, typeFilter, methodFilter]);
+  }, [from, to]);
+
+  const loadList = useCallback(async () => {
+    const qs = new URLSearchParams({
+      from,
+      to,
+      type: tab === 'income' ? 'income' : tab === 'expense' ? 'expense' : 'all',
+      method: methodFilter,
+      page: String(page),
+      limit: String(limit),
+    });
+    if (catFilter) qs.set('category', catFilter);
+    if (q.trim()) qs.set('q', q.trim());
+    try {
+      const r = await apiFetch<{ transactions: CashbookTransaction[]; summary: CashbookSummary; total: number }>(
+        `/api/cashbook?${qs.toString()}`
+      );
+      setTxs(r.transactions);
+      setSummary(r.summary);
+      setTotal(r.total);
+    } catch {
+      // ignore
+    }
+  }, [catFilter, from, limit, methodFilter, page, q, tab, to]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    if (tab === 'overview') void loadOverview();
+    else void loadList();
+  }, [loadList, loadOverview, tab]);
 
-  function openCreate(type: 'income' | 'expense') {
+  function openModal(type: 'income' | 'expense' | 'cost') {
     setModalType(type);
-    setCategory(type === 'income' ? 'thu_khac' : 'dien_nuoc');
-    setAmount(0);
-    setPaymentMethod('cash');
-    setTxDate(dateKeyOffset(0));
-    setDescription('');
-    setError('');
+    setFormCat(type === 'income' ? 'thu_khac' : type === 'cost' ? 'dien_nuoc' : 'chi_khac');
+    setFormMethod('cash');
+    setFormDate(todayDateInput());
+    setFormAmount(0);
+    setFormDesc('');
   }
 
-  async function handleCreate(e: FormEvent) {
-    e.preventDefault();
-    if (!modalType) return;
-    setSaving(true);
-    setError('');
+  async function submitVoucher() {
+    if (!modalType || formAmount <= 0 || !formDesc.trim()) {
+      setMsg('Vui lòng nhập đầy đủ số tiền và ghi chú.');
+      return;
+    }
     try {
-      await apiFetch('/api/cashbook', {
+      const r = await apiFetch<{ message: string }>('/api/cashbook', {
         method: 'POST',
         body: JSON.stringify({
-          tx_type: modalType,
-          category,
-          amount: Math.round(amount),
-          payment_method: paymentMethod,
-          tx_date: txDate,
-          description: description.trim(),
+          tx_type: modalType === 'income' ? 'income' : 'expense',
+          category: formCat,
+          payment_method: formMethod,
+          tx_date: formDate,
+          amount: formAmount,
+          description: formDesc.trim(),
         }),
       });
+      setMsg(r.message);
       setModalType(null);
-      void loadData();
+      if (tab === 'overview') void loadOverview();
+      else void loadList();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không thể lập phiếu.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleDelete(tx: CashbookTransaction) {
-    if (!confirm(`Xóa phiếu ${tx.tx_code} (${formatVnd(tx.amount)})?`)) return;
-    setError('');
-    try {
-      await apiFetch(`/api/cashbook/${tx.id}`, { method: 'DELETE' });
-      void loadData();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không thể xóa phiếu.');
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi lập phiếu.');
     }
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Sổ quỹ Thu – Chi & Chi phí</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Theo dõi dòng tiền và ghi nhận chi phí điện, nước, mặt bằng, lương, phí thẻ / giao hàng.
-          </p>
-        </div>
-        <div className="flex gap-2">
+    <div className="space-y-3">
+      {/* 4 Classic Suno Tabs */}
+      <div className="suno-tabs">
+        {[
+          { id: 'overview' as const, label: 'Tổng quan' },
+          { id: 'income' as const, label: 'Thu' },
+          { id: 'expense' as const, label: 'Chi' },
+          { id: 'ledger' as const, label: 'Sổ quỹ' },
+        ].map((t) => (
           <button
-            onClick={() => openCreate('income')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer"
+            key={t.id}
+            type="button"
+            onClick={() => { setTab(t.id); setPage(1); setCatFilter(''); }}
+            className={`suno-tab ${tab === t.id ? 'active' : ''}`}
           >
-            <Plus className="w-4 h-4" />
-            Lập phiếu thu
+            {t.label}
           </button>
-          <button
-            onClick={() => openCreate('expense')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
-          >
-            <Minus className="w-4 h-4" />
-            Lập phiếu chi
-          </button>
-        </div>
+        ))}
       </div>
 
-      {/* Balances */}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-start justify-between">
-          <div>
-            <p className="text-xs font-medium text-slate-500">Tồn quỹ tiền mặt</p>
-            <p className="text-xl font-bold text-slate-900 mt-1">{formatVnd(summary.cash_balance)}</p>
-          </div>
-          <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-600">
-            <Wallet className="w-5 h-5" />
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-start justify-between">
-          <div>
-            <p className="text-xs font-medium text-slate-500">Tồn CK / Thẻ</p>
-            <p className="text-xl font-bold text-slate-900 mt-1">
-              {formatVnd(summary.transfer_balance + summary.card_balance)}
-            </p>
-          </div>
-          <div className="p-2.5 rounded-xl bg-blue-50 text-[#0088ff]">
-            <CreditCard className="w-5 h-5" />
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-start justify-between">
-          <div>
-            <p className="text-xs font-medium text-slate-500">Tổng thu trong kỳ</p>
-            <p className="text-xl font-bold text-emerald-700 mt-1">
-              +{formatVnd(summary.total_income)}
-            </p>
-          </div>
-          <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-600">
-            <TrendingUp className="w-5 h-5" />
-          </div>
-        </div>
-        <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-start justify-between">
-          <div>
-            <p className="text-xs font-medium text-slate-500">Tổng chi trong kỳ</p>
-            <p className="text-xl font-bold text-red-600 mt-1">
-              -{formatVnd(summary.total_expense)}
-            </p>
-          </div>
-          <div className="p-2.5 rounded-xl bg-red-50 text-red-600">
-            <TrendingDown className="w-5 h-5" />
-          </div>
-        </div>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-          {error}
+      {msg && (
+        <div className="p-2 bg-[#dff0d8] border border-[#d6e9c6] text-[#3c763d] text-[13px] flex justify-between">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg('')} className="cursor-pointer font-bold">×</button>
         </div>
       )}
 
-      {/* Filters */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-center justify-between">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              { k: 'today', l: 'Hôm nay' },
-              { k: 'week', l: '7 ngày' },
-              { k: 'month', l: 'Tháng này' },
-              { k: 'all', l: 'Tất cả' },
-            ] as const
-          ).map((p) => (
-            <button
-              key={p.k}
-              onClick={() => setPreset(p.k)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                preset === p.k
-                  ? 'bg-[#0088ff] text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-              }`}
-            >
-              {p.l}
-            </button>
-          ))}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <select
-            value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm bg-white"
-          >
-            <option value="all">Thu & Chi</option>
-            <option value="income">Chỉ phiếu thu</option>
-            <option value="expense">Chỉ phiếu chi</option>
-          </select>
-          <select
-            value={methodFilter}
-            onChange={(e) => setMethodFilter(e.target.value as typeof methodFilter)}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm bg-white"
-          >
-            <option value="all">Mọi hình thức</option>
-            <option value="cash">Tiền mặt</option>
-            <option value="transfer">Chuyển khoản</option>
-            <option value="card">Quẹt thẻ</option>
-          </select>
-        </div>
-      </div>
+      {/* TAB 1: TỔNG QUAN */}
+      {tab === 'overview' && (
+        <div className="space-y-4">
+          <div className="flex justify-end">
+            <SunoDateRangeBar from={from} to={to} onChange={(nf, nt) => { setFrom(nf); setTo(nt); }} />
+          </div>
 
-      {/* Table */}
-      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Ngày</th>
-                <th className="px-4 py-3 font-semibold">Mã phiếu</th>
-                <th className="px-4 py-3 font-semibold">Loại</th>
-                <th className="px-4 py-3 font-semibold">Diễn giải</th>
-                <th className="px-4 py-3 font-semibold">Hình thức</th>
-                <th className="px-4 py-3 font-semibold text-right">Số tiền</th>
-                <th className="px-4 py-3 font-semibold text-right">Xóa</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            <SunoSolidKpi bg="#9abc32" icon={<Wallet className="w-8 h-8" />}>
+              <div className="text-[13px]">Tồn quỹ</div>
+              <div className="text-[22px] font-normal">{formatMoney(overview?.closing_balance)}</div>
+            </SunoSolidKpi>
+            <SunoSolidKpi bg="#6fb3e0" icon={<Clock className="w-8 h-8" />}>
+              <div className="text-[13px]">Đầu kỳ</div>
+              <div className="text-[22px] font-normal">{formatMoney(overview?.opening_balance)}</div>
+            </SunoSolidKpi>
+            <SunoSolidKpi bg="#d53f40" icon={<ArrowDownCircle className="w-8 h-8" />}>
+              <div className="text-[13px]">Thu</div>
+              <div className="text-[22px] font-normal">{formatMoney(overview?.total_income)}</div>
+            </SunoSolidKpi>
+            <SunoSolidKpi bg="#e8b110" icon={<ArrowUpCircle className="w-8 h-8" />}>
+              <div className="text-[13px]">Chi</div>
+              <div className="text-[22px] font-normal">{formatMoney(overview?.total_expense)}</div>
+            </SunoSolidKpi>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-3">
+              <div className="suno-widget">
+                <div className="suno-widget-header suno-widget-header-flat text-[14px] font-bold text-[#555]">
+                  DÒNG TIỀN THEO SỔ
+                </div>
+                <table className="suno-table">
+                  <thead>
+                    <tr>
+                      <th>Sổ quỹ</th>
+                      <th className="text-right">Đầu kỳ</th>
+                      <th className="text-right">Thu</th>
+                      <th className="text-right">Chi</th>
+                      <th className="text-right">Tồn cuối</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td className="font-semibold">Tiền mặt</td>
+                      <td className="text-right">{formatMoney(overview?.by_method.cash.opening)}</td>
+                      <td className="text-right text-[#3c763d]">{formatMoney(overview?.by_method.cash.income)}</td>
+                      <td className="text-right text-[#f0ad4e]">({formatMoney(overview?.by_method.cash.expense)})</td>
+                      <td className="text-right font-bold">{formatMoney(overview?.by_method.cash.closing)}</td>
+                    </tr>
+                    <tr>
+                      <td className="font-semibold">Tài khoản / Thẻ</td>
+                      <td className="text-right">{formatMoney(overview?.by_method.account.opening)}</td>
+                      <td className="text-right text-[#3c763d]">{formatMoney(overview?.by_method.account.income)}</td>
+                      <td className="text-right text-[#f0ad4e]">({formatMoney(overview?.by_method.account.expense)})</td>
+                      <td className="text-right font-bold">{formatMoney(overview?.by_method.account.closing)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="suno-widget">
+                <div className="suno-widget-header suno-widget-header-flat text-[14px] font-bold text-[#555]">
+                  PHẢI THU / PHẢI TRẢ
+                </div>
+                <div className="p-3 space-y-2 text-[13px]">
+                  <div className="flex justify-between">
+                    <span>Khoản phải thu (Khách nợ)</span>
+                    <strong className="text-[#3c763d]">{formatMoney(overview?.receivables)} đ</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Khoản phải trả (Nợ NCC)</span>
+                    <strong className="text-[#d15b47]">{formatMoney(overview?.payables)} đ</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="suno-widget">
+              <div className="suno-widget-header suno-widget-header-flat text-[14px] font-bold text-[#555]">
+                DÒNG TIỀN THEO HẠNG MỤC
+              </div>
+              <div className="p-3 space-y-3 text-[13px]">
+                <div>
+                  <div className="font-bold text-[#3c763d] mb-1.5">Thu</div>
+                  {(overview?.income_by_category ?? []).length === 0 ? (
+                    <div className="text-[#999] text-[12px]">Chưa có khoản thu.</div>
+                  ) : (
+                    overview!.income_by_category.map((c) => (
+                      <div key={c.category} className="flex justify-between py-1 border-b border-[#f0f0f0]">
+                        <span>{c.label}</span>
+                        <strong className="text-[#3c763d]">{formatMoney(c.amount)}</strong>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div>
+                  <div className="font-bold text-[#d15b47] mb-1.5">Chi</div>
+                  {(overview?.expense_by_category ?? []).length === 0 ? (
+                    <div className="text-[#999] text-[12px]">Chưa có khoản chi.</div>
+                  ) : (
+                    overview!.expense_by_category.map((c) => (
+                      <div key={c.category} className="flex justify-between py-1 border-b border-[#f0f0f0]">
+                        <span>{c.label}</span>
+                        <strong className="text-[#d15b47]">{formatMoney(c.amount)}</strong>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TABS 2, 3, 4: THU / CHI / SỔ QUỸ */}
+      {tab !== 'overview' && (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                type="text"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && void loadList()}
+                placeholder="Nhập mã hóa đơn hoặc ghi chú để tìm kiếm"
+                className="suno-input min-w-[230px]"
+              />
+              <button type="button" onClick={() => void loadList()} className="suno-btn suno-btn-primary">
+                <Search className="w-3.5 h-3.5" /> Tìm kiếm
+              </button>
+              <SunoDateRangeBar from={from} to={to} onChange={(nf, nt) => { setFrom(nf); setTo(nt); setPage(1); }} />
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {tab === 'income' && (
+                <button type="button" onClick={() => openModal('income')} className="suno-btn suno-btn-primary">
+                  <Plus className="w-3.5 h-3.5" /> Tạo phiếu thu
+                </button>
+              )}
+              {tab === 'expense' && (
+                <>
+                  <button type="button" onClick={() => openModal('expense')} className="suno-btn suno-btn-primary">
+                    <Plus className="w-3.5 h-3.5" /> Tạo phiếu chi
+                  </button>
+                  <button type="button" onClick={() => openModal('cost')} className="suno-btn suno-btn-warning">
+                    <Plus className="w-3.5 h-3.5" /> Tạo chi phí
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  exportRowsToExcel(
+                    txs.map((t) => ({
+                      'Ngày': t.tx_date,
+                      'Mã phiếu': t.tx_code,
+                      'Loại': t.tx_type === 'income' ? 'Thu' : 'Chi',
+                      'Hạng mục': CASHBOOK_CATEGORIES[t.category] ?? t.category,
+                      'Hình thức': t.payment_method,
+                      'Số tiền': t.amount,
+                      'Nhân viên': t.user_name || '',
+                      'Ghi chú': t.description,
+                    })),
+                    `so-quy-${tab}-${from}-${to}.xlsx`,
+                    'SoQuy'
+                  )
+                }
+                className="suno-btn suno-btn-success"
+              >
+                <Download className="w-3.5 h-3.5" /> Xuất excel
+              </button>
+            </div>
+          </div>
+
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
-                    Đang tải sổ quỹ...
-                  </td>
+                  <th>Ngày</th>
+                  <th>Mã phiếu</th>
+                  <th className="text-right">Số tiền</th>
+                  <th>Nhân viên</th>
+                  <th>
+                    <select value={methodFilter} onChange={(e) => { setMethodFilter(e.target.value); setPage(1); }} className="suno-select suno-select-sm font-normal">
+                      <option value="all">--Hình thức--</option>
+                      <option value="cash">Tiền mặt</option>
+                      <option value="transfer">Chuyển khoản</option>
+                      <option value="card">Thẻ</option>
+                    </select>
+                  </th>
+                  <th>
+                    <select value={catFilter} onChange={(e) => { setCatFilter(e.target.value); setPage(1); }} className="suno-select suno-select-sm font-normal">
+                      <option value="">--Loại phiếu--</option>
+                      {Object.entries(CASHBOOK_CATEGORIES).map(([k, v]) => (
+                        <option key={k} value={k}>{v}</option>
+                      ))}
+                    </select>
+                  </th>
+                  <th>Ghi chú</th>
+                  <th className="w-12 text-center" />
                 </tr>
-              ) : transactions.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-400">
-                    Chưa có giao dịch thu chi nào trong kỳ này.
-                  </td>
-                </tr>
-              ) : (
-                transactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-slate-50/80">
-                    <td className="px-4 py-3 font-mono text-xs text-slate-600">{tx.tx_date}</td>
-                    <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">
-                      {tx.tx_code}
+              </thead>
+              <tbody>
+                {txs.map((t) => (
+                  <tr key={t.id}>
+                    <td>{t.tx_date}</td>
+                    <td className="font-semibold text-[#428bca]">{t.tx_code}</td>
+                    <td className={`text-right font-bold ${t.tx_type === 'income' ? 'text-[#3c763d]' : 'text-[#d15b47]'}`}>
+                      {t.tx_type === 'income' ? '+' : '-'}{formatMoney(t.amount)}
                     </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`text-xs px-2 py-0.5 rounded-full font-medium ${
-                          tx.tx_type === 'income'
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-red-50 text-red-700'
-                        }`}
-                      >
-                        {CASHBOOK_CATEGORIES[tx.category] ?? tx.category}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-slate-700">{tx.description}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      {tx.payment_method === 'cash'
-                        ? 'Tiền mặt'
-                        : tx.payment_method === 'transfer'
-                        ? 'Chuyển khoản'
-                        : 'Quẹt thẻ'}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right font-bold whitespace-nowrap ${
-                        tx.tx_type === 'income' ? 'text-emerald-700' : 'text-red-600'
-                      }`}
-                    >
-                      {tx.tx_type === 'income' ? '+' : '-'}
-                      {formatVnd(tx.amount)}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      {!tx.reference_id ? (
+                    <td>{t.user_name || '—'}</td>
+                    <td>{t.payment_method === 'cash' ? 'Tiền mặt' : t.payment_method === 'transfer' ? 'CK' : 'Thẻ'}</td>
+                    <td>{CASHBOOK_CATEGORIES[t.category] ?? t.category}</td>
+                    <td>{t.description}</td>
+                    <td className="text-center">
+                      {!t.reference_id && (
                         <button
-                          onClick={() => handleDelete(tx)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                          title="Xóa phiếu thủ công"
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm(`Xóa phiếu ${t.tx_code}?`)) return;
+                            try {
+                              await apiFetch(`/api/cashbook/${t.id}`, { method: 'DELETE' });
+                              void loadList();
+                            } catch (err) {
+                              setMsg(err instanceof ApiError ? err.message : 'Không thể xóa.');
+                            }
+                          }}
+                          className="text-[#dd5a43] cursor-pointer"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                      ) : (
-                        <span className="text-[11px] text-slate-400 font-mono">Tự động</span>
                       )}
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                ))}
+                {txs.length === 0 && (
+                  <tr><td colSpan={8} className="text-center py-8 text-[#999]">Không có chứng từ thu chi nào.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
 
-      {/* Create Modal */}
+          <SunoPaginationFooter
+            page={page}
+            limit={limit}
+            total={total}
+            onPageChange={setPage}
+            onLimitChange={(l) => { setLimit(l); setPage(1); }}
+            left={
+              <>
+                <span>Tổng thu: <strong className="text-[#3c763d]">{formatMoney(summary.total_income)} đ</strong></span>
+                <span>Tổng chi: <strong className="text-[#d15b47]">{formatMoney(summary.total_expense)} đ</strong></span>
+              </>
+            }
+          />
+        </div>
+      )}
+
+      {/* Voucher Modal */}
       {modalType && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleCreate}
-            className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                {modalType === 'income' ? 'Lập phiếu thu' : 'Lập phiếu chi vận hành'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModalType(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+        <SunoModal
+          title={modalType === 'income' ? 'Tạo phiếu thu' : modalType === 'cost' ? 'Tạo chi phí vận hành' : 'Tạo phiếu chi'}
+          onClose={() => setModalType(null)}
+          maxWidth="max-w-md"
+          footer={
+            <>
+              <button type="button" onClick={() => setModalType(null)} className="suno-btn suno-btn-default">Đóng</button>
+              <button type="button" onClick={() => void submitVoucher()} className="suno-btn suno-btn-primary">Lưu</button>
+            </>
+          }
+        >
+          <div className="space-y-3 text-[13px]">
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Khoản mục</label>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-              >
-                {(modalType === 'income' ? INCOME_CATS : EXPENSE_CATS).map((c) => (
-                  <option key={c} value={c}>
-                    {CASHBOOK_CATEGORIES[c]}
-                  </option>
+              <label className="block font-semibold mb-1">Loại phiếu</label>
+              <select value={formCat} onChange={(e) => setFormCat(e.target.value)} className="suno-select w-full">
+                {(modalType === 'income' ? INCOME_CATS : EXPENSE_CATS).map((k) => (
+                  <option key={k} value={k}>{CASHBOOK_CATEGORIES[k] ?? k}</option>
                 ))}
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Số tiền (₫)</label>
-                <input
-                  type="number"
-                  required
-                  min={1}
-                  step={1000}
-                  value={amount}
-                  onChange={(e) => setAmount(Number(e.target.value))}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-bold"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Ngày</label>
-                <input
-                  type="date"
-                  required
-                  value={txDate}
-                  onChange={(e) => setTxDate(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-                />
-              </div>
+            <div className="flex gap-4 items-center">
+              <span className="font-semibold">Hình thức:</span>
+              {(['cash', 'transfer', 'card'] as const).map((m) => (
+                <label key={m} className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="radio" checked={formMethod === m} onChange={() => setFormMethod(m)} />
+                  {m === 'cash' ? 'Tiền mặt' : m === 'transfer' ? 'CK' : 'Thẻ'}
+                </label>
+              ))}
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Hình thức</label>
-              <select
-                value={paymentMethod}
-                onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}
-                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-              >
-                <option value="cash">Tiền mặt</option>
-                <option value="transfer">Chuyển khoản</option>
-                <option value="card">Quẹt thẻ</option>
-              </select>
+              <label className="block font-semibold mb-1">Ngày</label>
+              <input type="date" value={formDate} onChange={(e) => setFormDate(e.target.value)} className="suno-input w-full" />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Nội dung diễn giải <span className="text-red-500">*</span>
-              </label>
-              <input
-                type="text"
-                required
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="VD: Tiền điện tháng 12, tiền thuê mặt bằng..."
-                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-              />
+              <label className="block font-semibold mb-1">Số tiền (VNĐ)</label>
+              <input type="number" min={0} value={formAmount} onChange={(e) => setFormAmount(Number(e.target.value) || 0)} className="suno-input w-full text-right font-bold" />
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setModalType(null)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className={`px-5 py-2 rounded-lg text-white text-sm font-semibold disabled:opacity-60 cursor-pointer ${
-                  modalType === 'income'
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-red-600 hover:bg-red-700'
-                }`}
-              >
-                {saving ? 'Đang lưu...' : 'Xác nhận lưu'}
-              </button>
+            <div>
+              <label className="block font-semibold mb-1">Ghi chú / Nội dung</label>
+              <textarea rows={2} value={formDesc} onChange={(e) => setFormDesc(e.target.value)} className="w-full border border-[#d5d5d5] rounded-[3px] p-2" />
             </div>
-          </form>
-        </div>
+          </div>
+        </SunoModal>
       )}
     </div>
   );

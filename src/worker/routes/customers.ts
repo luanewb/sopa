@@ -1,6 +1,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type { Customer } from '../../shared/types';
+import type {
+  CashbookTransaction,
+  Customer,
+  CustomerDetailResponse,
+  CustomerGroup,
+  Order,
+} from '../../shared/types';
+import { logAudit } from '../lib/audit';
+import { compactDateKey, getVietnamDateKey } from '../lib/dates';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const customersRoutes = new Hono<AppEnv>();
@@ -22,12 +30,94 @@ async function generateNextCustomerCode(db: D1Database): Promise<string> {
   return `KH${String(next).padStart(4, '0')}`;
 }
 
+async function generatePtCode(db: D1Database, txDate: string): Promise<string> {
+  const prefix = `PT${compactDateKey(txDate)}-`;
+  const row = await db
+    .prepare(
+      `SELECT MAX(CAST(SUBSTR(tx_code, LENGTH(?) + 1) AS INTEGER)) as max_num
+       FROM cashbook_transactions WHERE tx_code LIKE ?`
+    )
+    .bind(prefix, `${prefix}%`)
+    .first<{ max_num: number | null }>();
+  return `${prefix}${String((row?.max_num ?? 0) + 1).padStart(4, '0')}`;
+}
+
+// ===== Customer Groups =====
+customersRoutes.get('/groups', requireAuth, requireRole('admin', 'cashier'), async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT cg.*, (SELECT COUNT(*) FROM customers cu WHERE cu.group_id = cg.id) as member_count
+     FROM customer_groups cg
+     ORDER BY cg.name COLLATE NOCASE ASC`
+  ).all<CustomerGroup>();
+  return c.json({ groups: results });
+});
+
+customersRoutes.post('/groups', requireAuth, requireRole('admin'), async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .object({
+      name: z.string().trim().min(1, 'Vui lòng nhập tên nhóm KH').max(100),
+      description: z.string().trim().max(300).optional().default(''),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu không hợp lệ.' }, 400);
+  }
+  const dup = await c.env.DB.prepare('SELECT id FROM customer_groups WHERE name = ?')
+    .bind(parsed.data.name)
+    .first<{ id: string }>();
+  if (dup) {
+    return c.json({ error: 'Tên nhóm khách hàng đã tồn tại.' }, 409);
+  }
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  await c.env.DB.prepare(
+    'INSERT INTO customer_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)'
+  )
+    .bind(id, parsed.data.name, parsed.data.description, now)
+    .run();
+  return c.json({ id, message: 'Đã tạo nhóm khách hàng.' }, 201);
+});
+
+customersRoutes.put('/groups/:id', requireAuth, requireRole('admin'), async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .object({
+      name: z.string().trim().min(1, 'Vui lòng nhập tên nhóm KH').max(100),
+      description: z.string().trim().max(300).optional().default(''),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu không hợp lệ.' }, 400);
+  }
+  await c.env.DB.prepare('UPDATE customer_groups SET name = ?, description = ? WHERE id = ?')
+    .bind(parsed.data.name, parsed.data.description, id)
+    .run();
+  return c.json({ ok: true, message: 'Đã cập nhật nhóm khách hàng.' });
+});
+
+customersRoutes.delete('/groups/:id', requireAuth, requireRole('admin'), async (c) => {
+  const id = c.req.param('id');
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE customers SET group_id = NULL WHERE group_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM customer_groups WHERE id = ?').bind(id),
+  ]);
+  return c.json({ ok: true, message: 'Đã xóa nhóm khách hàng.' });
+});
+
+// ===== Customers CRUD =====
 const customerSchema = z.object({
   code: z.string().trim().max(40).optional().default(''),
   name: z.string().trim().min(1, 'Tên khách hàng không được để trống').max(120),
   phone: z.string().trim().max(30).optional().nullable(),
   address: z.string().trim().max(255).optional().default(''),
   tax_code: z.string().trim().max(30).optional().default(''),
+  group_id: z.string().trim().optional().nullable(),
+  email: z.string().trim().max(120).optional().default(''),
+  gender: z.string().trim().max(20).optional().default(''),
+  dob: z.string().trim().max(20).optional().default(''),
+  id_card: z.string().trim().max(40).optional().default(''),
   points: z.coerce.number().int().min(0).optional(),
   debt: z.coerce.number().int().optional(),
   notes: z.string().trim().max(500).optional().default(''),
@@ -35,27 +125,49 @@ const customerSchema = z.object({
 
 customersRoutes.get('/', requireAuth, requireRole('admin', 'cashier'), async (c) => {
   const q = (c.req.query('q') ?? '').trim();
+  const filter = (c.req.query('filter') ?? 'all').trim();
+  const groupId = (c.req.query('group_id') ?? '').trim();
   const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
   const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 50) || 50));
   const offset = (page - 1) * limit;
 
-  const where = q ? 'WHERE name LIKE ? OR code LIKE ? OR phone LIKE ?' : '';
-  const params = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (q) {
+    where.push('(cu.name LIKE ? OR cu.code LIKE ? OR cu.phone LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  if (filter === 'purchased') {
+    where.push('cu.total_spent > 0');
+  } else if (filter === 'debt') {
+    where.push('cu.debt > 0');
+  }
+  if (groupId) {
+    where.push('cu.group_id = ?');
+    params.push(groupId);
+  }
+
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
   const stats = await c.env.DB.prepare(
     `SELECT COUNT(*) as total,
-            COALESCE(SUM(points), 0) as total_points,
-            COALESCE(SUM(debt), 0) as total_debt
-     FROM customers ${where}`
+            COALESCE(SUM(cu.points), 0) as total_points,
+            COALESCE(SUM(cu.debt), 0) as total_debt,
+            COALESCE(SUM(cu.total_spent), 0) as total_spent
+     FROM customers cu ${whereClause}`
   )
     .bind(...params)
-    .first<{ total: number; total_points: number; total_debt: number }>();
+    .first<{ total: number; total_points: number; total_debt: number; total_spent: number }>();
 
   const { results } = await c.env.DB.prepare(
-    `SELECT id, code, name, phone, address, tax_code, points, debt, total_spent, notes, created_at, updated_at
-     FROM customers
-     ${where}
-     ORDER BY updated_at DESC, name COLLATE NOCASE ASC
+    `SELECT cu.*, cg.name as group_name,
+            (SELECT MAX(o.created_at) FROM orders o WHERE o.customer_id = cu.id AND o.order_type = 'sale' AND o.status != 'cancelled') as last_order_at,
+            COALESCE((SELECT SUM(o.total_amount) FROM orders o WHERE o.customer_id = cu.id AND o.order_type = 'return' AND o.status != 'cancelled'), 0) as total_returned
+     FROM customers cu
+     LEFT JOIN customer_groups cg ON cg.id = cu.group_id
+     ${whereClause}
+     ORDER BY cu.updated_at DESC, cu.name COLLATE NOCASE ASC
      LIMIT ? OFFSET ?`
   )
     .bind(...params, limit, offset)
@@ -66,9 +178,140 @@ customersRoutes.get('/', requireAuth, requireRole('admin', 'cashier'), async (c)
     total: stats?.total ?? 0,
     total_points: stats?.total_points ?? 0,
     total_debt: stats?.total_debt ?? 0,
+    total_spent: stats?.total_spent ?? 0,
     page,
     limit,
   });
+});
+
+customersRoutes.get('/:id/detail', requireAuth, requireRole('admin', 'cashier'), async (c) => {
+  const id = c.req.param('id');
+  const customer = await c.env.DB.prepare(
+    `SELECT cu.*, cg.name as group_name,
+            (SELECT MAX(o.created_at) FROM orders o WHERE o.customer_id = cu.id AND o.order_type = 'sale' AND o.status != 'cancelled') as last_order_at,
+            COALESCE((SELECT SUM(o.total_amount) FROM orders o WHERE o.customer_id = cu.id AND o.order_type = 'return' AND o.status != 'cancelled'), 0) as total_returned
+     FROM customers cu
+     LEFT JOIN customer_groups cg ON cg.id = cu.group_id
+     WHERE cu.id = ?`
+  )
+    .bind(id)
+    .first<Customer>();
+
+  if (!customer) {
+    return c.json({ error: 'Không tìm thấy khách hàng.' }, 404);
+  }
+
+  const [ordersRes, prodsRes, paymentsRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT o.*, u.full_name as cashier_name
+       FROM orders o
+       LEFT JOIN users u ON u.id = o.user_id
+       WHERE o.customer_id = ?
+       ORDER BY o.created_at DESC
+       LIMIT 100`
+    )
+      .bind(id)
+      .all<Order>(),
+    c.env.DB.prepare(
+      `SELECT oi.product_id, p.sku as product_sku, p.name as product_name,
+              SUM(CASE WHEN o.order_type = 'sale' THEN oi.quantity ELSE -oi.quantity END) as total_qty,
+              SUM(CASE WHEN o.order_type = 'sale' THEN oi.line_total ELSE -oi.line_total END) as total_amount,
+              MAX(o.created_at) as last_purchased_at
+       FROM order_items oi
+       INNER JOIN orders o ON o.id = oi.order_id
+       LEFT JOIN products p ON p.id = oi.product_id
+       WHERE o.customer_id = ? AND o.status != 'cancelled'
+       GROUP BY oi.product_id
+       ORDER BY last_purchased_at DESC
+       LIMIT 100`
+    )
+      .bind(id)
+      .all<CustomerDetailResponse['purchased_products'][number]>(),
+    c.env.DB.prepare(
+      `SELECT ct.*, u.full_name as user_name
+       FROM cashbook_transactions ct
+       LEFT JOIN users u ON u.id = ct.user_id
+       WHERE ct.reference_id = ? OR ct.reference_id IN (SELECT order_code FROM orders WHERE customer_id = ?)
+       ORDER BY ct.created_at DESC
+       LIMIT 100`
+    )
+      .bind(customer.code, id)
+      .all<CashbookTransaction>(),
+  ]);
+
+  const totalItemsBought = prodsRes.results.reduce((s, r) => s + Number(r.total_qty ?? 0), 0);
+
+  const res: CustomerDetailResponse = {
+    customer,
+    purchased_products: prodsRes.results,
+    orders: ordersRes.results,
+    payments: paymentsRes.results,
+    total_items_bought: Math.round(totalItemsBought),
+  };
+
+  return c.json(res);
+});
+
+customersRoutes.post('/:id/pay-debt', requireAuth, requireRole('admin', 'cashier'), async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .object({
+      amount: z.coerce.number().int().positive('Số tiền thu nợ phải lớn hơn 0'),
+      payment_method: z.enum(['cash', 'transfer', 'card']).default('cash'),
+      notes: z.string().trim().max(300).optional().default(''),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu không hợp lệ.' }, 400);
+  }
+
+  const customer = await c.env.DB.prepare('SELECT id, code, name, debt FROM customers WHERE id = ?')
+    .bind(id)
+    .first<{ id: string; code: string; name: string; debt: number }>();
+  if (!customer) {
+    return c.json({ error: 'Không tìm thấy khách hàng.' }, 404);
+  }
+  if (parsed.data.amount > customer.debt) {
+    return c.json({ error: `Số tiền thu vượt quá dư nợ hiện tại (${customer.debt.toLocaleString('vi-VN')}đ).` }, 400);
+  }
+
+  const now = new Date().toISOString();
+  const todayVn = getVietnamDateKey();
+  const ptCode = await generatePtCode(c.env.DB, todayVn);
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE customers SET debt = debt - ?, updated_at = ? WHERE id = ?').bind(
+      parsed.data.amount,
+      now,
+      id
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO cashbook_transactions (id, tx_code, tx_type, category, amount, payment_method, reference_id, description, user_id, tx_date, created_at)
+       VALUES (?, ?, 'income', 'thu_no_kh', ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      crypto.randomUUID(),
+      ptCode,
+      parsed.data.amount,
+      parsed.data.payment_method,
+      customer.code,
+      parsed.data.notes || `Thu nợ khách hàng ${customer.name} (${customer.code})`,
+      user.id,
+      todayVn,
+      now
+    ),
+  ]);
+
+  await logAudit(
+    c.env.DB,
+    user,
+    'Khách hàng',
+    'Thu nợ',
+    `Thu nợ ${customer.name}: ${parsed.data.amount.toLocaleString('vi-VN')}đ (${ptCode})`
+  );
+
+  return c.json({ ok: true, tx_code: ptCode, message: `Đã thu nợ ${parsed.data.amount.toLocaleString('vi-VN')}đ (${ptCode}).` });
 });
 
 customersRoutes.post('/', requireAuth, requireRole('admin', 'cashier'), async (c) => {
@@ -82,6 +325,7 @@ customersRoutes.post('/', requireAuth, requireRole('admin', 'cashier'), async (c
   const data = parsed.data;
   const code = data.code || (await generateNextCustomerCode(c.env.DB));
   const phone = normalizeNullable(data.phone);
+  const groupId = normalizeNullable(data.group_id);
 
   const dupCode = await c.env.DB.prepare('SELECT id FROM customers WHERE code = ?')
     .bind(code)
@@ -104,10 +348,29 @@ customersRoutes.post('/', requireAuth, requireRole('admin', 'cashier'), async (c
   const debt = user.role === 'admin' ? data.debt ?? 0 : 0;
 
   await c.env.DB.prepare(
-    `INSERT INTO customers (id, code, name, phone, address, tax_code, points, debt, total_spent, notes, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+    `INSERT INTO customers (
+      id, code, name, phone, address, tax_code, group_id, email, gender, dob, id_card,
+      points, debt, total_spent, notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
   )
-    .bind(id, code, data.name, phone, data.address, data.tax_code, points, debt, data.notes, now, now)
+    .bind(
+      id,
+      code,
+      data.name,
+      phone,
+      data.address,
+      data.tax_code,
+      groupId,
+      data.email,
+      data.gender,
+      data.dob,
+      data.id_card,
+      points,
+      debt,
+      data.notes,
+      now,
+      now
+    )
     .run();
 
   return c.json(
@@ -119,6 +382,11 @@ customersRoutes.post('/', requireAuth, requireRole('admin', 'cashier'), async (c
         phone,
         address: data.address,
         tax_code: data.tax_code,
+        group_id: groupId,
+        email: data.email,
+        gender: data.gender,
+        dob: data.dob,
+        id_card: data.id_card,
         points,
         debt,
         total_spent: 0,
@@ -151,6 +419,7 @@ customersRoutes.put('/:id', requireAuth, requireRole('admin', 'cashier'), async 
   const data = parsed.data;
   const code = data.code || existing.code;
   const phone = normalizeNullable(data.phone);
+  const groupId = normalizeNullable(data.group_id);
 
   const dupCode = await c.env.DB.prepare('SELECT id FROM customers WHERE code = ? AND id != ?')
     .bind(code, id)
@@ -173,11 +442,28 @@ customersRoutes.put('/:id', requireAuth, requireRole('admin', 'cashier'), async 
 
   await c.env.DB.prepare(
     `UPDATE customers
-     SET code = ?, name = ?, phone = ?, address = ?, tax_code = ?,
+     SET code = ?, name = ?, phone = ?, address = ?, tax_code = ?, group_id = ?,
+         email = ?, gender = ?, dob = ?, id_card = ?,
          points = ?, debt = ?, notes = ?, updated_at = ?
      WHERE id = ?`
   )
-    .bind(code, data.name, phone, data.address, data.tax_code, points, debt, data.notes, now, id)
+    .bind(
+      code,
+      data.name,
+      phone,
+      data.address,
+      data.tax_code,
+      groupId,
+      data.email,
+      data.gender,
+      data.dob,
+      data.id_card,
+      points,
+      debt,
+      data.notes,
+      now,
+      id
+    )
     .run();
 
   return c.json({ ok: true, message: 'Đã cập nhật khách hàng.' });

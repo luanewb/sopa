@@ -1,372 +1,387 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Plus, Pencil, Trash2, X, Tag } from 'lucide-react';
-import type { Category, Promotion } from '../../shared/types';
-import { ApiError, apiFetch, formatVnd } from '../lib/api';
-
-function todayKey(): string {
-  const vn = new Date(Date.now() + 7 * 3600 * 1000);
-  return `${vn.getUTCFullYear()}-${String(vn.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    vn.getUTCDate()
-  ).padStart(2, '0')}`;
-}
+import { useCallback, useEffect, useState } from 'react';
+import { Plus, Search, Trash2, ArrowLeft, Calendar, Edit } from 'lucide-react';
+import type { CalendarEvent, Category, Promotion } from '../../shared/types';
+import { ApiError, apiFetch } from '../lib/api';
+import { formatMoney, SunoModal, todayDateInput } from '../components/SunoUI';
 
 export default function PromotionsPage() {
+  const [view, setView] = useState<'list' | 'create'>('list');
   const [promotions, setPromotions] = useState<Promotion[]>([]);
+  const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
-  const [today, setToday] = useState(todayKey());
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [today, setToday] = useState(todayDateInput());
+  const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [msg, setMsg] = useState('');
 
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState<Promotion | null>(null);
+  // Form
+  const [editId, setEditId] = useState<string | null>(null);
+  const [scope, setScope] = useState<'product' | 'order'>('order');
   const [name, setName] = useState('');
+  const [code, setCode] = useState('');
   const [promoType, setPromoType] = useState<'percent' | 'fixed'>('percent');
   const [value, setValue] = useState(10);
-  const [minOrderAmount, setMinOrderAmount] = useState(0);
+  const [minOrder, setMinOrder] = useState(0);
   const [categoryId, setCategoryId] = useState('');
-  const [startDate, setStartDate] = useState(todayKey());
-  const [endDate, setEndDate] = useState(todayKey());
-  const [isActive, setIsActive] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState('');
+  const [maxUses, setMaxUses] = useState(0);
+  const [requireCode, setRequireCode] = useState(false);
+  const [startDate, setStartDate] = useState(todayDateInput());
+  const [endDate, setEndDate] = useState(todayDateInput());
+  const [notes, setNotes] = useState('');
+
+  // Event modal
+  const [eventModal, setEventModal] = useState(false);
+  const [evTitle, setEvTitle] = useState('');
+  const [evDate, setEvDate] = useState(todayDateInput());
 
   const loadData = useCallback(async () => {
-    setLoading(true);
     try {
-      const [pRes, cRes] = await Promise.all([
-        apiFetch<{ promotions: Promotion[]; today: string }>('/api/promotions'),
-        apiFetch<{ categories: Category[] }>('/api/categories'),
+      const qs = new URLSearchParams();
+      if (q.trim()) qs.set('q', q.trim());
+      if (statusFilter) qs.set('status', statusFilter);
+      const [pRes, eRes] = await Promise.all([
+        apiFetch<{ promotions: Promotion[]; today: string }>(`/api/promotions?${qs.toString()}`),
+        apiFetch<{ events: CalendarEvent[] }>('/api/promotions/events'),
       ]);
       setPromotions(pRes.promotions);
       setToday(pRes.today);
-      setCategories(cRes.categories);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được khuyến mãi.');
-    } finally {
-      setLoading(false);
+      setEvents(eRes.events);
+    } catch {
+      // ignore
     }
+  }, [q, statusFilter]);
+
+  useEffect(() => {
+    apiFetch<{ categories: Category[] }>('/api/categories').then((r) => setCategories(r.categories)).catch(() => {});
   }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  function openCreate() {
-    setEditing(null);
-    setName('');
-    setPromoType('percent');
-    setValue(10);
-    setMinOrderAmount(0);
-    setCategoryId('');
-    setStartDate(today);
-    setEndDate(today);
-    setIsActive(true);
-    setFormError('');
-    setModalOpen(true);
+  function openCreate(p?: Promotion) {
+    if (p) {
+      setEditId(p.id);
+      setScope(p.apply_scope ?? 'order');
+      setName(p.name);
+      setCode(p.code ?? '');
+      setPromoType(p.promo_type);
+      setValue(p.value);
+      setMinOrder(p.min_order_amount);
+      setCategoryId(p.category_id ?? '');
+      setMaxUses(p.max_uses ?? 0);
+      setRequireCode((p.require_code ?? 0) === 1);
+      setStartDate(p.start_date);
+      setEndDate(p.end_date);
+      setNotes(p.notes ?? '');
+    } else {
+      setEditId(null);
+      setScope('order');
+      setName('');
+      setCode('');
+      setPromoType('percent');
+      setValue(10);
+      setMinOrder(0);
+      setCategoryId('');
+      setMaxUses(0);
+      setRequireCode(false);
+      setStartDate(today);
+      setEndDate(today);
+      setNotes('');
+    }
+    setView('create');
   }
 
-  function openEdit(p: Promotion) {
-    setEditing(p);
-    setName(p.name);
-    setPromoType(p.promo_type);
-    setValue(p.value);
-    setMinOrderAmount(p.min_order_amount);
-    setCategoryId(p.category_id ?? '');
-    setStartDate(p.start_date.slice(0, 10));
-    setEndDate(p.end_date.slice(0, 10));
-    setIsActive(p.is_active === 1);
-    setFormError('');
-    setModalOpen(true);
-  }
-
-  async function handleSave(e: FormEvent) {
-    e.preventDefault();
-    setFormError('');
-    setSaving(true);
+  async function savePromo(isActive: number) {
     try {
       const payload = {
-        name: name.trim(),
+        name,
+        code,
+        apply_scope: scope,
         promo_type: promoType,
-        value: Number(value),
-        min_order_amount: Number(minOrderAmount) || 0,
+        value,
+        min_order_amount: minOrder,
         category_id: categoryId || null,
+        max_uses: maxUses,
+        require_code: requireCode ? 1 : 0,
         start_date: startDate,
         end_date: endDate,
-        is_active: isActive ? 1 : 0,
+        notes,
+        is_active: isActive,
       };
-      if (editing) {
-        await apiFetch(`/api/promotions/${editing.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
+      if (editId) {
+        await apiFetch(`/api/promotions/${editId}`, { method: 'PUT', body: JSON.stringify(payload) });
       } else {
-        await apiFetch('/api/promotions', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        await apiFetch('/api/promotions', { method: 'POST', body: JSON.stringify(payload) });
       }
-      setModalOpen(false);
+      setView('list');
+      setMsg('Đã lưu chương trình khuyến mãi.');
       void loadData();
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'Không thể lưu khuyến mãi.');
-    } finally {
-      setSaving(false);
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi lưu khuyến mãi.');
     }
   }
 
-  async function handleDelete(p: Promotion) {
-    if (!confirm(`Xóa chương trình "${p.name}"?`)) return;
-    try {
-      await apiFetch(`/api/promotions/${p.id}`, { method: 'DELETE' });
-      void loadData();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không thể xóa.');
-    }
+  async function saveEvent() {
+    if (!evTitle.trim()) return;
+    await apiFetch('/api/promotions/events', {
+      method: 'POST',
+      body: JSON.stringify({ title: evTitle.trim(), event_date: evDate }),
+    });
+    setEventModal(false);
+    setEvTitle('');
+    void loadData();
   }
 
   function getStatusBadge(p: Promotion) {
-    if (p.is_active !== 1) {
-      return <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">Tạm dừng</span>;
-    }
-    if (p.end_date < today) {
-      return <span className="text-xs px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium">Đã kết thúc</span>;
-    }
-    if (p.start_date > today) {
-      return <span className="text-xs px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 font-medium">Sắp diễn ra</span>;
-    }
-    return <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">Đang chạy</span>;
+    if (p.is_active === 0) return <span className="suno-badge suno-badge-orange">Lưu tạm</span>;
+    if (p.end_date < today) return <span className="suno-badge suno-badge-gray">Hết hạn</span>;
+    if (p.start_date > today) return <span className="suno-badge suno-badge-blue">Chưa bắt đầu</span>;
+    return <span className="suno-badge suno-badge-green">Đang chạy</span>;
+  }
+
+  if (view === 'create') {
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5e5e5]">
+          <div className="flex items-center gap-4">
+            <h3 className="suno-page-title">{editId ? 'Sửa khuyến mãi' : 'Tạo khuyến mãi'}</h3>
+            <label className="inline-flex items-center gap-1 cursor-pointer">
+              <input type="radio" checked={scope === 'product'} onChange={() => setScope('product')} /> Hàng hóa
+            </label>
+            <label className="inline-flex items-center gap-1 cursor-pointer">
+              <input type="radio" checked={scope === 'order'} onChange={() => setScope('order')} /> Hóa đơn
+            </label>
+          </div>
+          <div className="flex gap-1.5">
+            <button type="button" onClick={() => void savePromo(0)} className="suno-btn suno-btn-warning">Lưu tạm</button>
+            <button type="button" onClick={() => void savePromo(1)} className="suno-btn suno-btn-primary">Lưu và kích hoạt</button>
+            <button type="button" onClick={() => setView('list')} className="suno-btn suno-btn-default">
+              <ArrowLeft className="w-3.5 h-3.5" /> Trở về
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-[13px]">
+          <div className="lg:col-span-8 suno-widget p-4 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold mb-1">Tên chương trình *</label>
+                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Nhập tên chương trình khuyến mãi" className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Mã chương trình</label>
+                <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="Hệ thống tự tạo nếu để trống" className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Từ ngày</label>
+                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Đến ngày</label>
+                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Loại giảm giá</label>
+                <select value={promoType} onChange={(e) => setPromoType(e.target.value as 'percent' | 'fixed')} className="suno-select w-full">
+                  <option value="percent">Theo phần trăm (%)</option>
+                  <option value="fixed">Theo số tiền (VNĐ)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Mức giảm ({promoType === 'percent' ? '%' : 'VNĐ'})</label>
+                <input type="number" min={0} value={value} onChange={(e) => setValue(Number(e.target.value) || 0)} className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Đơn hàng từ (VNĐ)</label>
+                <input type="number" min={0} value={minOrder} onChange={(e) => setMinOrder(Number(e.target.value) || 0)} className="suno-input w-full" />
+              </div>
+              <div>
+                <label className="block font-semibold mb-1">Số phiếu áp dụng (0 = không giới hạn)</label>
+                <input type="number" min={0} value={maxUses} onChange={(e) => setMaxUses(Number(e.target.value) || 0)} className="suno-input w-full" />
+              </div>
+            </div>
+            {scope === 'product' && (
+              <div>
+                <label className="block font-semibold mb-1">Nhóm hàng áp dụng</label>
+                <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="suno-select w-full">
+                  <option value="">Tất cả nhóm hàng</option>
+                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </div>
+            )}
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={requireCode} onChange={(e) => setRequireCode(e.target.checked)} />
+              Áp dụng nhập mã voucher?
+            </label>
+            <div>
+              <label className="block font-semibold mb-1">Ghi chú</label>
+              <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full border border-[#d5d5d5] rounded-[3px] p-2" />
+            </div>
+          </div>
+
+          <div className="lg:col-span-4 suno-widget p-4 space-y-3">
+            <div className="font-bold border-b pb-1.5">Phạm vi áp dụng</div>
+            <label className="flex items-center gap-2"><input type="checkbox" defaultChecked /> Tất cả cửa hàng</label>
+            <label className="flex items-center gap-2"><input type="checkbox" defaultChecked /> Tất cả khách hàng</label>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Chương trình khuyến mãi</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Tạo mã/mức giảm giá theo %, tiền cố định, nhóm hàng hoặc giá trị đơn tối thiểu để áp dụng ngay ở POS.
-          </p>
-        </div>
-        <button
-          onClick={openCreate}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0088ff] hover:bg-[#0070d6] text-white text-sm font-semibold shadow-sm cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Tạo khuyến mãi
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5e5e5]">
+        <h3 className="suno-page-title">Chương trình khuyến mãi</h3>
+        <button type="button" onClick={() => openCreate()} className="suno-btn suno-btn-primary">
+          <Plus className="w-3.5 h-3.5" /> Tạo khuyến mãi
         </button>
       </div>
 
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-          {error}
-        </div>
+      {msg && (
+        <div className="p-2 bg-[#dff0d8] border border-[#d6e9c6] text-[#3c763d] text-[13px]">{msg}</div>
       )}
 
-      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Chương trình</th>
-                <th className="px-4 py-3 font-semibold">Mức giảm</th>
-                <th className="px-4 py-3 font-semibold">Điều kiện</th>
-                <th className="px-4 py-3 font-semibold">Thời gian</th>
-                <th className="px-4 py-3 font-semibold">Trạng thái</th>
-                <th className="px-4 py-3 font-semibold text-right">Thao tác</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        {/* Left 70% promotions list */}
+        <div className="lg:col-span-8 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="Nhập mã hoặc tên để tìm chương trình"
+              className="suno-input flex-1 min-w-[200px]"
+            />
+            <button type="button" onClick={() => void loadData()} className="suno-btn suno-btn-primary">
+              <Search className="w-3.5 h-3.5" /> Tìm kiếm
+            </button>
+          </div>
+
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                    Đang tải chương trình khuyến mãi...
-                  </td>
+                  <th>Chương trình KM</th>
+                  <th>Mã</th>
+                  <th>
+                    <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="suno-select suno-select-sm font-normal">
+                      <option value="">Trạng thái</option>
+                      <option value="running">Đang chạy</option>
+                      <option value="draft">Lưu tạm</option>
+                      <option value="upcoming">Chưa bắt đầu</option>
+                      <option value="expired">Hết hạn</option>
+                    </select>
+                  </th>
+                  <th>Mức giảm</th>
+                  <th>Thời gian</th>
+                  <th className="w-16 text-center" />
                 </tr>
-              ) : promotions.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                    <Tag className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                    Chưa có chương trình khuyến mãi nào.
-                  </td>
-                </tr>
-              ) : (
-                promotions.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50/80">
-                    <td className="px-4 py-3 font-semibold text-slate-900">{p.name}</td>
-                    <td className="px-4 py-3 font-bold text-[#0070d6]">
-                      {p.promo_type === 'percent' ? `-${p.value}%` : `-${formatVnd(p.value)}`}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      <div>
-                        Đơn tối thiểu:{' '}
-                        <strong>{p.min_order_amount > 0 ? formatVnd(p.min_order_amount) : 'Không giới hạn'}</strong>
-                      </div>
-                      <div>Nhóm hàng: {p.category_name || 'Toàn cửa hàng'}</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 font-mono">
-                      {p.start_date} → {p.end_date}
-                    </td>
-                    <td className="px-4 py-3">{getStatusBadge(p)}</td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap space-x-1">
-                      <button
-                        onClick={() => openEdit(p)}
-                        className="p-1.5 rounded-lg text-slate-500 hover:bg-blue-50 hover:text-[#0088ff] cursor-pointer"
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(p)}
-                        className="p-1.5 rounded-lg text-slate-500 hover:bg-red-50 hover:text-red-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {promotions.length === 0 ? (
+                  <tr><td colSpan={6} className="text-center py-8 text-[#999]">Chưa có chương trình khuyến mãi nào.</td></tr>
+                ) : (
+                  promotions.map((p) => (
+                    <tr key={p.id}>
+                      <td className="font-semibold text-[#428bca]">{p.name}</td>
+                      <td>{p.code || '—'}</td>
+                      <td>{getStatusBadge(p)}</td>
+                      <td className="font-bold">
+                        {p.promo_type === 'percent' ? `-${p.value}%` : `-${formatMoney(p.value)}đ`}
+                      </td>
+                      <td className="text-[12px] whitespace-nowrap">{p.start_date} → {p.end_date}</td>
+                      <td className="text-center">
+                        <div className="inline-flex gap-1.5">
+                          <button type="button" onClick={() => openCreate(p)} className="text-[#428bca] cursor-pointer"><Edit className="w-3.5 h-3.5" /></button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!confirm(`Xóa CTKM "${p.name}"?`)) return;
+                              await apiFetch(`/api/promotions/${p.id}`, { method: 'DELETE' });
+                              void loadData();
+                            }}
+                            className="text-[#dd5a43] cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="suno-footer-bar">
+            <div className="flex gap-4 text-[13px]">
+              <span>- Số chương trình: <strong className="text-[#f0ad4e]">{promotions.length}</strong></span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right 30% Upcoming events */}
+        <div className="lg:col-span-4 suno-widget self-start">
+          <div className="suno-widget-header suno-widget-header-flat text-[14px] font-semibold text-[#555]">
+            <span className="inline-flex items-center gap-1.5">
+              <Calendar className="w-4 h-4" /> Sự kiện sắp diễn ra
+            </span>
+            <button type="button" onClick={() => setEventModal(true)} className="suno-btn suno-btn-primary suno-btn-sm">
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="p-3 space-y-2 text-[13px]">
+            {events.length === 0 ? (
+              <div className="text-[#999] text-center py-4">Chưa có sự kiện nào.</div>
+            ) : (
+              events.map((ev) => (
+                <div key={ev.id} className="flex items-center justify-between border-b border-[#f0f0f0] pb-1.5">
+                  <div>
+                    <div className="font-semibold text-[#2b7dbc]">{ev.title}</div>
+                    <div className="text-[11.5px] text-[#777]">{ev.event_date}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch(`/api/promotions/events/${ev.id}`, { method: 'DELETE' });
+                      void loadData();
+                    }}
+                    className="text-[#dd5a43] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </div>
 
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSave}
-            className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-6 space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                {editing ? 'Sửa chương trình khuyến mãi' : 'Tạo chương trình khuyến mãi'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+      {eventModal && (
+        <SunoModal
+          title="Thêm sự kiện sắp diễn ra"
+          onClose={() => setEventModal(false)}
+          maxWidth="max-w-sm"
+          footer={
+            <>
+              <button type="button" onClick={() => setEventModal(false)} className="suno-btn suno-btn-default">Đóng</button>
+              <button type="button" onClick={() => void saveEvent()} className="suno-btn suno-btn-primary">Lưu</button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <div>
+              <label className="block font-semibold mb-1">Tên sự kiện</label>
+              <input value={evTitle} onChange={(e) => setEvTitle(e.target.value)} className="suno-input w-full" placeholder="VD: Khuyến mãi 8/3" />
             </div>
-            {formError && (
-              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-                {formError}
-              </div>
-            )}
-            <div className="grid sm:grid-cols-2 gap-3">
-              <div className="sm:col-span-2">
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Tên chương trình <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="VD: Giảm 10% cuối tuần"
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Loại giảm giá</label>
-                <select
-                  value={promoType}
-                  onChange={(e) => setPromoType(e.target.value as 'percent' | 'fixed')}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                >
-                  <option value="percent">Theo phần trăm (%)</option>
-                  <option value="fixed">Số tiền cố định (₫)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Mức giảm ({promoType === 'percent' ? '%' : '₫'})
-                </label>
-                <input
-                  type="number"
-                  required
-                  min={1}
-                  max={promoType === 'percent' ? 100 : undefined}
-                  value={value}
-                  onChange={(e) => setValue(Number(e.target.value))}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm font-bold"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Đơn tối thiểu (₫)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step={1000}
-                  value={minOrderAmount}
-                  onChange={(e) => setMinOrderAmount(Number(e.target.value))}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">
-                  Áp dụng nhóm hàng
-                </label>
-                <select
-                  value={categoryId}
-                  onChange={(e) => setCategoryId(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                >
-                  <option value="">Toàn cửa hàng</option>
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Từ ngày</label>
-                <input
-                  type="date"
-                  required
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Đến ngày</label>
-                <input
-                  type="date"
-                  required
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-                />
-              </div>
+            <div>
+              <label className="block font-semibold mb-1">Ngày diễn ra</label>
+              <input type="date" value={evDate} onChange={(e) => setEvDate(e.target.value)} className="suno-input w-full" />
             </div>
-            <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isActive}
-                onChange={(e) => setIsActive(e.target.checked)}
-              />
-              Kích hoạt chương trình
-            </label>
-            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-5 py-2 rounded-lg bg-[#0088ff] hover:bg-[#0070d6] text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {saving ? 'Đang lưu...' : 'Lưu khuyến mãi'}
-              </button>
-            </div>
-          </form>
-        </div>
+          </div>
+        </SunoModal>
       )}
     </div>
   );

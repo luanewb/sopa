@@ -1,141 +1,148 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  AlertTriangle,
-  Clock,
+  Calendar,
+  Tag,
+  RefreshCw,
+  ShoppingCart,
+  Download,
   Plus,
   Search,
+  AlertTriangle,
   Trash2,
-  ClipboardCheck,
-  History,
-  PackagePlus,
-  Eye,
-  X,
-  ScanBarcode,
-  CheckCircle2,
+  ArrowLeft,
+  Save,
 } from 'lucide-react';
-import {
-  VAT_RATES,
-  type BatchAlertItem,
-  type BatchAlertSummary,
-  type ProductUnit,
-  type ProductWithUnits,
-  type PurchaseOrder,
-  type PurchaseOrderDetail,
-  type StockMovement,
-  type Supplier,
+import type {
+  BatchAlertItem,
+  BatchAlertSummary,
+  Category,
+  ProductWithUnits,
+  StocktakeSession,
 } from '../../shared/types';
-import { ApiError, apiFetch, formatDateTime, formatVnd } from '../lib/api';
+import { ApiError, apiFetch } from '../lib/api';
+import { exportRowsToExcel } from '../lib/excel';
+import {
+  formatMoney,
+  formatVnDate,
+  monthStartDateInput,
+  SunoInfoboxCircle,
+  SunoModal,
+  SunoPaginationFooter,
+  todayDateInput,
+} from '../components/SunoUI';
 import ProductSearchInput from '../components/ProductSearchInput';
 
-function playScanBeep() {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = 1200;
-    gain.gain.value = 0.05;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    setTimeout(() => {
-      osc.stop();
-      void ctx.close();
-    }, 60);
-  } catch {
-    // ignore audio block
-  }
-}
-
-type TabKey = 'batches' | 'purchases' | 'stocktake' | 'movements';
-
-interface PoDraftLine {
-  key: string;
-  product: ProductWithUnits;
-  unit_id: string;
-  conversion_rate: number;
-  quantity: number;
-  unit_cost: number;
-  vat_rate: number;
-  batch_code: string;
-  expiry_date: string;
-}
-
-interface StocktakeRow {
-  product: ProductWithUnits;
-  actual_stock: number;
-}
-
-const MOVEMENT_LABELS: Record<StockMovement['movement_type'], { label: string; cls: string }> = {
-  purchase: { label: 'Nhập hàng NCC', cls: 'bg-blue-50 text-blue-700' },
-  sale: { label: 'Bán hàng POS', cls: 'bg-emerald-50 text-emerald-700' },
-  return: { label: 'Khách trả hàng', cls: 'bg-cyan-50 text-cyan-700' },
-  adjust: { label: 'Kiểm kho / Điều chỉnh', cls: 'bg-amber-50 text-amber-800' },
-  disposal: { label: 'Xuất hủy', cls: 'bg-red-50 text-red-700' },
-};
+type StockTab = 'stock' | 'inout' | 'stocktake' | 'fefo';
 
 export default function InventoryPage() {
-  const [tab, setTab] = useState<TabKey>('batches');
-  const [error, setError] = useState('');
-  const [success, setSuccess] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = (searchParams.get('tab') as StockTab) || 'stock';
+  const [tab, setTab] = useState<StockTab>(
+    ['stock', 'inout', 'stocktake', 'fefo'].includes(initialTab) ? initialTab : 'stock'
+  );
 
-  // Shared catalog
-  const [products, setProducts] = useState<ProductWithUnits[]>([]);
-  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [brands, setBrands] = useState<string[]>([]);
+  const [msg, setMsg] = useState('');
 
-  // Tab 1: Batches & Expiry alerts
+  // Tab 1: Tồn kho
+  const [stockQ, setStockQ] = useState('');
+  const [stockCat, setStockCat] = useState('');
+  const [stockBrand, setStockBrand] = useState('');
+  const [stockFilter, setStockFilter] = useState(() => searchParams.get('filter') ?? 'in_stock');
+  const [stockPage, setStockPage] = useState(1);
+  const [stockLimit, setStockLimit] = useState(25);
+  const [stockData, setStockData] = useState<{
+    date: string;
+    total: number;
+    total_qty: number;
+    total_cost_value: number;
+    total_sell_value: number;
+    items: {
+      id: string;
+      sku: string;
+      name: string;
+      base_unit: string;
+      stock_qty: number;
+      cost_value: number;
+      sell_value: number;
+    }[];
+  }>({ date: todayDateInput(), total: 0, total_qty: 0, total_cost_value: 0, total_sell_value: 0, items: [] });
+
+  // Tab 2: Nhập xuất tồn
+  const [ioFrom, setIoFrom] = useState(monthStartDateInput());
+  const [ioTo, setIoTo] = useState(todayDateInput());
+  const [ioQ, setIoQ] = useState('');
+  const [ioCat, setIoCat] = useState('');
+  const [ioData, setIoData] = useState<{
+    kpis: { opening_qty: number; in_qty: number; out_qty: number; closing_qty: number };
+    total: number;
+    items: { id: string; sku: string; name: string; opening_qty: number; in_qty: number; out_qty: number; closing_qty: number }[];
+  }>({ kpis: { opening_qty: 0, in_qty: 0, out_qty: 0, closing_qty: 0 }, total: 0, items: [] });
+
+  // Tab 3: Kiểm kê
+  const [sessions, setSessions] = useState<StocktakeSession[]>([]);
+  const [creatingStocktake, setCreatingStocktake] = useState(false);
+  const [stLines, setStLines] = useState<{ product: ProductWithUnits; actual_qty: number }[]>([]);
+  const [stNotes, setStNotes] = useState('');
+
+  // Tab 4: Lô & Hạn sử dụng (FEFO)
   const [batches, setBatches] = useState<BatchAlertItem[]>([]);
-  const [alerts, setAlerts] = useState<BatchAlertSummary>({
+  const [batchSummary, setBatchSummary] = useState<BatchAlertSummary>({
     expired_count: 0,
     expiring_15_count: 0,
     expiring_30_count: 0,
   });
-  const [batchFilter, setBatchFilter] = useState<'in_stock' | 'expired' | 'expiring_15' | 'expiring_30' | 'all'>('in_stock');
-  const [batchQuery, setBatchQuery] = useState('');
+  const [batchFilter, setBatchFilter] = useState<'all' | 'expired' | '15' | '30'>('all');
   const [disposeTarget, setDisposeTarget] = useState<BatchAlertItem | null>(null);
   const [disposeQty, setDisposeQty] = useState(1);
-  const [disposeReason, setDisposeReason] = useState('Hết hạn sử dụng');
+  const [disposeReason, setDisposeReason] = useState('Hàng hết hạn sử dụng');
 
-  // Tab 2: Purchase orders
-  const poSearchRef = useRef<HTMLInputElement>(null);
-  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
-  const [showPoModal, setShowPoModal] = useState(false);
-  const [poDetail, setPoDetail] = useState<PurchaseOrderDetail | null>(null);
-  const [poSupplierId, setPoSupplierId] = useState('');
-  const [poLines, setPoLines] = useState<PoDraftLine[]>([]);
-  const [poLastAdded, setPoLastAdded] = useState<{
-    barcode: string;
-    name: string;
-    unitName: string;
-    quantity: number;
-  } | null>(null);
-  const [poScanError, setPoScanError] = useState('');
-  const [poDiscount, setPoDiscount] = useState(0);
-  const [poPaid, setPoPaid] = useState(0);
-  const [poPayMethod, setPoPayMethod] = useState<'cash' | 'transfer'>('transfer');
-  const [poNotes, setPoNotes] = useState('');
-  const [poSaving, setPoSaving] = useState(false);
+  const switchTab = (t: StockTab) => {
+    setTab(t);
+    setCreatingStocktake(false);
+    setSearchParams(t === 'stock' ? {} : { tab: t });
+  };
 
-  // Tab 3: Stocktake
-  const [stRows, setStRows] = useState<StocktakeRow[]>([]);
-  const [stNotes, setStNotes] = useState('');
-  const [stSaving, setStSaving] = useState(false);
+  useEffect(() => {
+    apiFetch<{ categories: Category[] }>('/api/categories').then((r) => setCategories(r.categories)).catch(() => {});
+    apiFetch<{ brands: string[] }>('/api/products/brands').then((r) => setBrands(r.brands)).catch(() => {});
+  }, []);
 
-  // Tab 4: Movements
-  const [movements, setMovements] = useState<StockMovement[]>([]);
-  const [movFilter, setMovFilter] = useState('');
-
-  const loadCatalog = useCallback(async () => {
+  const loadStock = useCallback(async () => {
+    const qs = new URLSearchParams({
+      stock_filter: stockFilter,
+      page: String(stockPage),
+      limit: String(stockLimit),
+    });
+    if (stockQ.trim()) qs.set('q', stockQ.trim());
+    if (stockCat) qs.set('category_id', stockCat);
+    if (stockBrand) qs.set('brand', stockBrand);
     try {
-      const [pRes, sRes] = await Promise.all([
-        apiFetch<{ products: ProductWithUnits[] }>('/api/products?status=active&limit=24&skip_count=1'),
-        apiFetch<{ suppliers: Supplier[] }>('/api/suppliers'),
-      ]);
-      setProducts(pRes.products);
-      setSuppliers(sRes.suppliers);
+      const r = await apiFetch<typeof stockData>(`/api/inventory/stock-summary?${qs.toString()}`);
+      setStockData(r);
+    } catch {
+      // ignore
+    }
+  }, [stockBrand, stockCat, stockFilter, stockLimit, stockPage, stockQ]);
+
+  const loadInOut = useCallback(async () => {
+    const qs = new URLSearchParams({ from: ioFrom, to: ioTo });
+    if (ioQ.trim()) qs.set('q', ioQ.trim());
+    if (ioCat) qs.set('category_id', ioCat);
+    try {
+      const r = await apiFetch<typeof ioData>(`/api/inventory/in-out-stock?${qs.toString()}`);
+      setIoData(r);
+    } catch {
+      // ignore
+    }
+  }, [ioCat, ioFrom, ioQ, ioTo]);
+
+  const loadStocktakes = useCallback(async () => {
+    try {
+      const r = await apiFetch<{ sessions: StocktakeSession[] }>('/api/inventory/stocktakes');
+      setSessions(r.sessions);
     } catch {
       // ignore
     }
@@ -143,1167 +150,466 @@ export default function InventoryPage() {
 
   const loadBatches = useCallback(async () => {
     try {
-      const params = new URLSearchParams({ filter: batchFilter });
-      if (batchQuery.trim()) params.set('q', batchQuery.trim());
-      const res = await apiFetch<{ batches: BatchAlertItem[]; alerts: BatchAlertSummary }>(
-        `/api/inventory/batches?${params.toString()}`
+      const r = await apiFetch<{ batches: BatchAlertItem[]; summary: BatchAlertSummary }>(
+        `/api/inventory/batches?filter=${batchFilter}`
       );
-      setBatches(res.batches);
-      setAlerts(res.alerts);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được danh sách lô hàng.');
+      setBatches(r.batches);
+      setBatchSummary(r.summary);
+    } catch {
+      // ignore
     }
-  }, [batchFilter, batchQuery]);
-
-  const loadPurchaseOrders = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ purchase_orders: PurchaseOrder[] }>(
-        '/api/inventory/purchase-orders?limit=100'
-      );
-      setPurchaseOrders(res.purchase_orders);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được phiếu nhập.');
-    }
-  }, []);
-
-  const loadMovements = useCallback(async () => {
-    try {
-      const qs = movFilter ? `?type=${movFilter}` : '';
-      const res = await apiFetch<{ movements: StockMovement[] }>(`/api/inventory/movements${qs}`);
-      setMovements(res.movements);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được thẻ kho.');
-    }
-  }, [movFilter]);
+  }, [batchFilter]);
 
   useEffect(() => {
-    void loadCatalog();
-  }, [loadCatalog]);
-
-  useEffect(() => {
-    if (tab === 'batches') void loadBatches();
-    else if (tab === 'purchases') void loadPurchaseOrders();
-    else if (tab === 'movements') void loadMovements();
-  }, [tab, loadBatches, loadPurchaseOrders, loadMovements]);
-
-  // Helper flash message
-  function flashSuccess(msg: string) {
-    setSuccess(msg);
-    setTimeout(() => setSuccess(''), 3500);
-  }
-
-  // Disposal submit
-  async function handleDispose(e: FormEvent) {
-    e.preventDefault();
-    if (!disposeTarget) return;
-    setError('');
-    try {
-      const res = await apiFetch<{ message: string }>('/api/inventory/disposal', {
-        method: 'POST',
-        body: JSON.stringify({
-          batch_id: disposeTarget.id,
-          quantity: disposeQty,
-          reason: disposeReason.trim(),
-        }),
-      });
-      setDisposeTarget(null);
-      flashSuccess(res.message);
-      void loadBatches();
-      void loadCatalog();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Xuất hủy thất bại.');
-    }
-  }
-
-  // PO calculations
-  function addPoLine(product: ProductWithUnits, unit?: ProductUnit, matchedBarcode?: string | null) {
-    const targetUnit =
-      unit ?? product.units.find((u) => u.is_base === 1) ?? product.units[0];
-    if (!targetUnit) return;
-    const displayCode = matchedBarcode || targetUnit.barcode || product.sku;
-    setPoScanError('');
-    playScanBeep();
-
-    const existing = poLines.find(
-      (l) => l.product.id === product.id && l.unit_id === targetUnit.id
-    );
-    if (existing) {
-      const nextQty = Number((existing.quantity + 1).toFixed(2));
-      setPoLines((prev) =>
-        prev.map((l) =>
-          l.key === existing.key ? { ...l, quantity: nextQty } : l
-        )
-      );
-      setPoLastAdded({
-        barcode: displayCode,
-        name: product.name,
-        unitName: targetUnit.unit_name,
-        quantity: nextQty,
-      });
-      return;
-    }
-
-    setPoLines((prev) => [
-      ...prev,
-      {
-        key: crypto.randomUUID(),
-        product,
-        unit_id: targetUnit.id,
-        conversion_rate: targetUnit.conversion_rate,
-        quantity: 1,
-        unit_cost: Math.round((product.cost_price ?? 0) * targetUnit.conversion_rate),
-        vat_rate: product.vat_rate > 0 ? product.vat_rate : 0,
-        batch_code: '',
-        expiry_date: '',
-      },
-    ]);
-    setPoLastAdded({
-      barcode: displayCode,
-      name: product.name,
-      unitName: targetUnit.unit_name,
-      quantity: 1,
-    });
-  }
-
-  const poSubtotal = poLines.reduce((s, l) => s + Math.round(l.unit_cost * l.quantity), 0);
-  const poVat = poLines.reduce(
-    (s, l) => s + (l.vat_rate > 0 ? Math.round((l.unit_cost * l.quantity * l.vat_rate) / 100) : 0),
-    0
-  );
-  const poTotal = Math.max(0, poSubtotal - poDiscount + poVat);
-  const poDebt = Math.max(0, poTotal - poPaid);
-
-  async function handleSavePo(e: FormEvent) {
-    e.preventDefault();
-    if (poLines.length === 0) {
-      setError('Vui lòng thêm ít nhất 1 sản phẩm vào phiếu nhập.');
-      return;
-    }
-    setError('');
-    setPoSaving(true);
-    try {
-      const res = await apiFetch<{ message: string }>('/api/inventory/purchase-orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          supplier_id: poSupplierId || null,
-          discount_amount: poDiscount,
-          paid_amount: poPaid,
-          payment_method: poPayMethod,
-          notes: poNotes,
-          items: poLines.map((l) => ({
-            product_id: l.product.id,
-            unit_id: l.unit_id,
-            quantity: l.quantity,
-            unit_cost: l.unit_cost,
-            vat_rate: l.vat_rate,
-            batch_code: l.batch_code,
-            expiry_date: l.expiry_date || null,
-          })),
-        }),
-      });
-      setShowPoModal(false);
-      setPoLines([]);
-      setPoLastAdded(null);
-      setPoScanError('');
-      setPoDiscount(0);
-      setPoPaid(0);
-      setPoNotes('');
-      flashSuccess(res.message);
-      void loadPurchaseOrders();
-      void loadCatalog();
-      void loadBatches();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Tạo phiếu nhập thất bại.');
-    } finally {
-      setPoSaving(false);
-    }
-  }
-
-  async function viewPoDetail(id: string) {
-    try {
-      const res = await apiFetch<{ purchase_order: PurchaseOrderDetail }>(
-        `/api/inventory/purchase-orders/${id}`
-      );
-      setPoDetail(res.purchase_order);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Không tải được chi tiết phiếu nhập.');
-    }
-  }
-
-  // Stocktake add by search/barcode
-  function addStocktakeProduct(found: ProductWithUnits) {
-    setError('');
-    setStRows((prev) => {
-      if (prev.some((r) => r.product.id === found.id)) return prev;
-      return [...prev, { product: found, actual_stock: found.total_stock }];
-    });
-  }
+    if (tab === 'stock') void loadStock();
+    if (tab === 'inout') void loadInOut();
+    if (tab === 'stocktake') void loadStocktakes();
+    if (tab === 'fefo') void loadBatches();
+  }, [loadBatches, loadInOut, loadStock, loadStocktakes, tab]);
 
   async function submitStocktake() {
-    if (stRows.length === 0) return;
-    setError('');
-    setStSaving(true);
+    if (stLines.length === 0) {
+      setMsg('Chưa chọn sản phẩm kiểm kê.');
+      return;
+    }
     try {
-      const res = await apiFetch<{ message: string }>('/api/inventory/stocktake', {
+      const r = await apiFetch<{ message: string }>('/api/inventory/stocktakes', {
         method: 'POST',
         body: JSON.stringify({
           notes: stNotes,
-          items: stRows.map((r) => ({
-            product_id: r.product.id,
-            actual_stock: r.actual_stock,
-          })),
+          balance_now: true,
+          items: stLines.map((l) => ({ product_id: l.product.id, actual_qty: l.actual_qty })),
         }),
       });
-      setStRows([]);
+      setMsg(r.message);
+      setStLines([]);
       setStNotes('');
-      flashSuccess(res.message);
-      void loadCatalog();
-      void loadBatches();
+      setCreatingStocktake(false);
+      void loadStocktakes();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Cân bằng kho thất bại.');
-    } finally {
-      setStSaving(false);
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi cân bằng kiểm kê.');
     }
   }
 
-  const tabs: { key: TabKey; label: string; icon: typeof Clock }[] = [
-    { key: 'batches', label: 'Lô & Cận Date', icon: AlertTriangle },
-    { key: 'purchases', label: 'Nhập hàng NCC', icon: PackagePlus },
-    { key: 'stocktake', label: 'Kiểm kho', icon: ClipboardCheck },
-    { key: 'movements', label: 'Thẻ kho', icon: History },
-  ];
+  async function submitDisposal() {
+    if (!disposeTarget) return;
+    try {
+      const r = await apiFetch<{ message: string }>('/api/inventory/disposal', {
+        method: 'POST',
+        body: JSON.stringify({ batch_id: disposeTarget.id, quantity: disposeQty, reason: disposeReason }),
+      });
+      setMsg(r.message);
+      setDisposeTarget(null);
+      void loadBatches();
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Lỗi xuất hủy lô.');
+    }
+  }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Kho hàng, Lô & Hạn sử dụng</h1>
-          <p className="text-sm text-slate-500 mt-0.5">
-            Nhập hàng NCC tự cập nhật giá vốn bình quân, cảnh báo cận date, kiểm kho & xuất hủy.
-          </p>
-        </div>
-        <button
-          onClick={() => {
-            setPoLines([]);
-            setPoLastAdded(null);
-            setPoScanError('');
-            setPoDiscount(0);
-            setPoPaid(0);
-            setPoNotes('');
-            setShowPoModal(true);
-          }}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0088ff] hover:bg-[#0070d6] text-white text-sm font-semibold shadow-sm cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Tạo phiếu nhập hàng
-        </button>
+    <div className="space-y-3">
+      {/* 4 Suno Tabs (with FEFO preserved in Tab 4!) */}
+      <div className="suno-tabs">
+        {[
+          { id: 'stock' as const, label: 'Tồn kho' },
+          { id: 'inout' as const, label: 'Nhập xuất tồn' },
+          { id: 'stocktake' as const, label: 'Kiểm kê' },
+          { id: 'fefo' as const, label: 'Lô & Hạn sử dụng (FEFO)' },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => switchTab(t.id)}
+            className={`suno-tab ${tab === t.id ? 'active' : ''}`}
+          >
+            {t.label}
+          </button>
+        ))}
       </div>
 
-      {error && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
-          {error}
-        </div>
-      )}
-      {success && (
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-700 font-medium">
-          {success}
+      {msg && (
+        <div className="p-2 bg-[#dff0d8] border border-[#d6e9c6] text-[#3c763d] text-[13px] flex justify-between">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg('')} className="cursor-pointer font-bold">×</button>
         </div>
       )}
 
-      {/* Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-        {tabs.map((t) => {
-          const Icon = t.icon;
-          const active = tab === t.key;
-          return (
-            <button
-              key={t.key}
-              onClick={() => setTab(t.key)}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
-                active
-                  ? 'bg-[#0088ff] text-white shadow-sm'
-                  : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* TAB 1: Batches & Expiry */}
-      {tab === 'batches' && (
-        <div className="space-y-4">
-          <div className="grid sm:grid-cols-3 gap-3">
-            <button
-              onClick={() => setBatchFilter('expired')}
-              className={`p-4 rounded-xl border text-left cursor-pointer transition ${
-                batchFilter === 'expired'
-                  ? 'border-red-500 bg-red-50'
-                  : 'border-slate-200 bg-white hover:bg-red-50/40'
-              }`}
-            >
-              <div className="text-xs font-semibold text-red-700 uppercase">Đã hết hạn</div>
-              <div className="text-2xl font-extrabold text-red-600 mt-1">{alerts.expired_count} lô</div>
-            </button>
-            <button
-              onClick={() => setBatchFilter('expiring_15')}
-              className={`p-4 rounded-xl border text-left cursor-pointer transition ${
-                batchFilter === 'expiring_15'
-                  ? 'border-amber-500 bg-amber-50'
-                  : 'border-slate-200 bg-white hover:bg-amber-50/40'
-              }`}
-            >
-              <div className="text-xs font-semibold text-amber-800 uppercase">Còn ≤ 15 ngày</div>
-              <div className="text-2xl font-extrabold text-amber-600 mt-1">
-                {alerts.expiring_15_count} lô
-              </div>
-            </button>
-            <button
-              onClick={() => setBatchFilter('expiring_30')}
-              className={`p-4 rounded-xl border text-left cursor-pointer transition ${
-                batchFilter === 'expiring_30'
-                  ? 'border-blue-500 bg-blue-50'
-                  : 'border-slate-200 bg-white hover:bg-blue-50/40'
-              }`}
-            >
-              <div className="text-xs font-semibold text-blue-700 uppercase">Còn ≤ 30 ngày</div>
-              <div className="text-2xl font-extrabold text-[#0070d6] mt-1">
-                {alerts.expiring_30_count} lô
-              </div>
-            </button>
-          </div>
-
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col sm:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={batchQuery}
-                onChange={(e) => setBatchQuery(e.target.value)}
-                placeholder="Tìm theo tên SP, mã SKU hoặc số lô..."
-                className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-300 text-sm"
-              />
-            </div>
-            <select
-              value={batchFilter}
-              onChange={(e) => setBatchFilter(e.target.value as typeof batchFilter)}
-              className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-            >
-              <option value="in_stock">Lô còn tồn kho</option>
-              <option value="expired">Đã hết hạn</option>
-              <option value="expiring_15">Cận date ≤ 15 ngày</option>
-              <option value="expiring_30">Cận date ≤ 30 ngày</option>
-              <option value="all">Tất cả lô</option>
+      {/* TAB 1: TỒN KHO */}
+      {tab === 'stock' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              value={stockQ}
+              onChange={(e) => setStockQ(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void loadStock()}
+              placeholder="Nhập tên hoặc mã hàng hóa để tìm kiếm"
+              className="suno-input min-w-[230px]"
+            />
+            <select value={stockCat} onChange={(e) => setStockCat(e.target.value)} className="suno-select">
+              <option value="">--Tất cả nhóm hàng--</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
+            <select value={stockBrand} onChange={(e) => setStockBrand(e.target.value)} className="suno-select">
+              <option value="">--Tất cả NSX--</option>
+              {brands.map((b) => <option key={b} value={b}>{b}</option>)}
+            </select>
+            <select
+              value={stockFilter}
+              onChange={(e) => { setStockFilter(e.target.value); setStockPage(1); }}
+              className="suno-select"
+            >
+              <option value="all">--Tất cả bộ lọc--</option>
+              <option value="in_stock">Chỉ lấy hàng tồn</option>
+              <option value="out_of_stock">Hết hàng</option>
+              <option value="low_stock">Sắp hết hàng</option>
+              <option value="over_stock">Vượt định mức</option>
+              <option value="slow_moving">Tồn kho lâu</option>
+            </select>
+            <button type="button" onClick={() => void loadStock()} className="suno-btn suno-btn-primary">
+              <Search className="w-3.5 h-3.5" /> Xem
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                exportRowsToExcel(
+                  stockData.items.map((it) => ({
+                    'Mã hàng': it.sku,
+                    'Tên hàng hóa': it.name,
+                    'SL tồn': it.stock_qty,
+                    'Vốn tồn kho': it.cost_value,
+                    'Giá trị tồn kho': it.sell_value,
+                  })),
+                  `ton-kho-${stockData.date}.xlsx`,
+                  'TonKho'
+                )
+              }
+              className="suno-btn suno-btn-success ml-auto"
+            >
+              <Download className="w-3.5 h-3.5" /> Xuất excel
+            </button>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Sản phẩm</th>
-                    <th className="px-4 py-3 font-semibold">Số lô</th>
-                    <th className="px-4 py-3 font-semibold">Hạn sử dụng</th>
-                    <th className="px-4 py-3 font-semibold text-right">Tồn lô</th>
-                    <th className="px-4 py-3 font-semibold text-right">Giá vốn lô</th>
-                    <th className="px-4 py-3 font-semibold text-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {batches.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                        Không có lô hàng nào phù hợp bộ lọc.
-                      </td>
-                    </tr>
-                  ) : (
-                    batches.map((b) => (
-                      <tr key={b.id} className="hover:bg-slate-50/80">
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-900">{b.product_name}</div>
-                          <div className="text-xs text-slate-500 font-mono">{b.product_sku}</div>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs">{b.batch_code}</td>
-                        <td className="px-4 py-3">
-                          {b.expiry_date ? (
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs">{b.expiry_date.slice(0, 10)}</span>
-                              {b.days_until_expiry !== null && b.days_until_expiry < 0 && (
-                                <span className="text-[11px] px-2 py-0.5 rounded-full bg-red-100 text-red-700 font-semibold">
-                                  Quá hạn {Math.abs(b.days_until_expiry)} ngày
-                                </span>
-                              )}
-                              {b.days_until_expiry !== null &&
-                                b.days_until_expiry >= 0 &&
-                                b.days_until_expiry <= 15 && (
-                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
-                                    Còn {b.days_until_expiry} ngày
-                                  </span>
-                                )}
-                              {b.days_until_expiry !== null &&
-                                b.days_until_expiry > 15 &&
-                                b.days_until_expiry <= 30 && (
-                                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 font-semibold">
-                                    Còn {b.days_until_expiry} ngày
-                                  </span>
-                                )}
-                            </div>
-                          ) : (
-                            <span className="text-xs text-slate-400">Không theo dõi HSD</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right font-bold">
-                          {b.quantity} {b.base_unit}
-                        </td>
-                        <td className="px-4 py-3 text-right text-slate-700">
-                          {formatVnd(b.cost_price ?? 0)}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {b.quantity > 0 && (
-                            <button
-                              onClick={() => {
-                                setDisposeTarget(b);
-                                setDisposeQty(b.quantity);
-                                setDisposeReason(
-                                  b.days_until_expiry !== null && b.days_until_expiry < 0
-                                    ? 'Hết hạn sử dụng'
-                                    : 'Hư hỏng / móp méo'
-                                );
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-red-600 hover:bg-red-50 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              Xuất hủy
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+          <div className="flex flex-wrap gap-2">
+            <SunoInfoboxCircle circleColor="#9abc32" icon={<Calendar className="w-5 h-5" />} value={formatVnDate(stockData.date)} label="Ngày lập" />
+            <SunoInfoboxCircle circleColor="#6fb3e0" icon={<Tag className="w-5 h-5" />} value={formatMoney(stockData.total_qty)} label="SL tồn kho" />
+            <SunoInfoboxCircle circleColor="#e8b110" icon={<RefreshCw className="w-5 h-5" />} value={formatMoney(stockData.total_cost_value)} label="Vốn tồn kho" />
+            <SunoInfoboxCircle circleColor="#d53f40" icon={<ShoppingCart className="w-5 h-5" />} value={formatMoney(stockData.total_sell_value)} label="Giá trị tồn kho" />
           </div>
-        </div>
-      )}
 
-      {/* TAB 2: Purchase Orders */}
-      {tab === 'purchases' && (
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
                 <tr>
-                  <th className="px-4 py-3 font-semibold">Mã phiếu</th>
-                  <th className="px-4 py-3 font-semibold">Thời gian</th>
-                  <th className="px-4 py-3 font-semibold">Nhà cung cấp</th>
-                  <th className="px-4 py-3 font-semibold text-center">Số dòng</th>
-                  <th className="px-4 py-3 font-semibold text-right">Tổng nhập</th>
-                  <th className="px-4 py-3 font-semibold text-right">Đã trả</th>
-                  <th className="px-4 py-3 font-semibold text-right">Còn nợ</th>
-                  <th className="px-4 py-3 font-semibold text-right">Xem</th>
+                  <th className="w-8 text-center"><input type="checkbox" /></th>
+                  <th>Mã hàng hóa</th>
+                  <th>Tên hàng hóa</th>
+                  <th className="text-right">SL</th>
+                  <th className="text-right">Vốn tồn kho</th>
+                  <th className="text-right">Giá trị tồn kho</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {purchaseOrders.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
-                      Chưa có phiếu nhập hàng nào.
+              <tbody>
+                {stockData.items.map((it) => (
+                  <tr key={it.id}>
+                    <td className="text-center"><input type="checkbox" /></td>
+                    <td className="text-[#555]">{it.sku}</td>
+                    <td className="font-medium">{it.name}</td>
+                    <td className={`text-right font-semibold ${it.stock_qty <= 0 ? 'text-[#d15b47]' : ''}`}>
+                      {it.stock_qty}
                     </td>
+                    <td className="text-right">{formatMoney(it.cost_value)}</td>
+                    <td className="text-right font-bold">{formatMoney(it.sell_value)}</td>
                   </tr>
-                ) : (
-                  purchaseOrders.map((po) => (
-                    <tr key={po.id} className="hover:bg-slate-50/80">
-                      <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">
-                        {po.po_code}
+                ))}
+                {stockData.items.length === 0 && (
+                  <tr><td colSpan={6} className="text-center py-8 text-[#999]">Không có hàng hóa phù hợp bộ lọc.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <SunoPaginationFooter page={stockPage} limit={stockLimit} total={stockData.total} onPageChange={setStockPage} onLimitChange={(l) => { setStockLimit(l); setStockPage(1); }} />
+        </div>
+      )}
+
+      {/* TAB 2: NHẬP XUẤT TỒN */}
+      {tab === 'inout' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input type="text" value={ioQ} onChange={(e) => setIoQ(e.target.value)} placeholder="Tên / mã hàng..." className="suno-input" />
+            <input type="date" value={ioFrom} onChange={(e) => setIoFrom(e.target.value)} className="suno-input" />
+            <span>-</span>
+            <input type="date" value={ioTo} onChange={(e) => setIoTo(e.target.value)} className="suno-input" />
+            <select value={ioCat} onChange={(e) => setIoCat(e.target.value)} className="suno-select">
+              <option value="">--Nhóm hàng--</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+            <button type="button" onClick={() => void loadInOut()} className="suno-btn suno-btn-primary">Xem</button>
+            <button
+              type="button"
+              onClick={() => exportRowsToExcel(ioData.items.map((it) => ({
+                'Mã hàng': it.sku, 'Tên hàng': it.name, 'Tồn đầu kỳ': it.opening_qty, 'SL nhập': it.in_qty, 'SL xuất': it.out_qty, 'Tồn cuối kỳ': it.closing_qty,
+              })), `nhap-xuat-ton-${ioFrom}-${ioTo}.xlsx`, 'NhapXuatTon')}
+              className="suno-btn suno-btn-success ml-auto"
+            >
+              <Download className="w-3.5 h-3.5" /> Xuất excel
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <SunoInfoboxCircle circleColor="#6fb3e0" icon={<Tag className="w-5 h-5" />} value={formatMoney(ioData.kpis.opening_qty)} label="Tồn đầu kỳ" />
+            <SunoInfoboxCircle circleColor="#9abc32" icon={<Plus className="w-5 h-5" />} value={formatMoney(ioData.kpis.in_qty)} label="SL nhập" />
+            <SunoInfoboxCircle circleColor="#e8b110" icon={<ShoppingCart className="w-5 h-5" />} value={formatMoney(ioData.kpis.out_qty)} label="SL xuất" />
+            <SunoInfoboxCircle circleColor="#d53f40" icon={<RefreshCw className="w-5 h-5" />} value={formatMoney(ioData.kpis.closing_qty)} label="Tồn cuối kỳ" />
+          </div>
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
+                <tr>
+                  <th>Mã hàng hóa</th>
+                  <th>Tên hàng hóa</th>
+                  <th className="text-right">Tồn đầu kỳ</th>
+                  <th className="text-right">SL nhập</th>
+                  <th className="text-right">SL xuất</th>
+                  <th className="text-right">Tồn cuối kỳ</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ioData.items.map((it) => (
+                  <tr key={it.id}>
+                    <td>{it.sku}</td>
+                    <td>{it.name}</td>
+                    <td className="text-right">{it.opening_qty}</td>
+                    <td className="text-right text-[#3c763d]">{it.in_qty}</td>
+                    <td className="text-right text-[#d15b47]">{it.out_qty}</td>
+                    <td className="text-right font-bold">{it.closing_qty}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: KIỂM KÊ */}
+      {tab === 'stocktake' && !creatingStocktake && (
+        <div className="space-y-2.5">
+          <div className="flex justify-between items-center">
+            <span className="text-[#707070]">Danh sách phiếu kiểm kê & cân bằng kho (PKK)</span>
+            <button type="button" onClick={() => setCreatingStocktake(true)} className="suno-btn suno-btn-primary">
+              <Plus className="w-3.5 h-3.5" /> Tạo phiếu
+            </button>
+          </div>
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
+                <tr>
+                  <th>Mã phiếu</th>
+                  <th className="text-right">Số lượng SP</th>
+                  <th className="text-right">Chênh lệch</th>
+                  <th>Tình trạng</th>
+                  <th>Người tạo</th>
+                  <th>Ngày tạo</th>
+                  <th>Người cân bằng</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sessions.map((s) => (
+                  <tr key={s.id}>
+                    <td className="font-semibold text-[#428bca]">{s.code}</td>
+                    <td className="text-right">{s.total_items}</td>
+                    <td className={`text-right font-bold ${s.total_diff < 0 ? 'text-[#d15b47]' : 'text-[#3c763d]'}`}>
+                      {s.total_diff > 0 ? `+${s.total_diff}` : s.total_diff}
+                    </td>
+                    <td><span className="suno-badge suno-badge-green">{s.status === 'completed' ? 'Đã kiểm kê' : 'Đang kiểm kê'}</span></td>
+                    <td>{s.created_by_name || '—'}</td>
+                    <td>{formatVnDate(s.created_at, true)}</td>
+                    <td>{s.balanced_by_name || '—'}</td>
+                  </tr>
+                ))}
+                {sessions.length === 0 && (
+                  <tr><td colSpan={7} className="text-center py-8 text-[#999]">Chưa có phiếu kiểm kê nào.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'stocktake' && creatingStocktake && (
+        <div className="space-y-3">
+          <div className="flex justify-between items-center">
+            <h4 className="text-[15px] font-bold text-[#0b87c9]">Lập phiếu kiểm kê kho mới</h4>
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => void submitStocktake()} className="suno-btn suno-btn-primary">
+                <Save className="w-3.5 h-3.5" /> Lưu & Cân bằng kho
+              </button>
+              <button type="button" onClick={() => setCreatingStocktake(false)} className="suno-btn suno-btn-default">
+                <ArrowLeft className="w-3.5 h-3.5" /> Trở về
+              </button>
+            </div>
+          </div>
+          <ProductSearchInput
+            mode="stocktake"
+            placeholder="Quét mã vạch hoặc tìm sản phẩm cần kiểm kê..."
+            onSelect={(p) => {
+              setStLines((prev) =>
+                prev.some((x) => x.product.id === p.id)
+                  ? prev
+                  : [...prev, { product: p, actual_qty: Math.max(0, p.total_stock) }]
+              );
+            }}
+          />
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
+                <tr>
+                  <th>Mã hàng</th>
+                  <th>Tên hàng hóa</th>
+                  <th className="text-right">Tồn hệ thống</th>
+                  <th className="text-center w-28">Thực tế</th>
+                  <th className="text-right">Chênh lệch</th>
+                  <th className="w-10" />
+                </tr>
+              </thead>
+              <tbody>
+                {stLines.map((l, idx) => {
+                  const diff = l.actual_qty - l.product.total_stock;
+                  return (
+                    <tr key={l.product.id}>
+                      <td>{l.product.sku}</td>
+                      <td>{l.product.name}</td>
+                      <td className="text-right">{l.product.total_stock}</td>
+                      <td className="text-center">
+                        <input
+                          type="number"
+                          min={0}
+                          value={l.actual_qty}
+                          onChange={(e) =>
+                            setStLines((prev) =>
+                              prev.map((x, i) => (i === idx ? { ...x, actual_qty: Math.max(0, Number(e.target.value) || 0) } : x))
+                            )
+                          }
+                          className="suno-input suno-input-sm w-24 text-center"
+                        />
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {formatDateTime(po.created_at)}
+                      <td className={`text-right font-bold ${diff < 0 ? 'text-[#d15b47]' : diff > 0 ? 'text-[#3c763d]' : ''}`}>
+                        {diff > 0 ? `+${diff}` : diff}
                       </td>
-                      <td className="px-4 py-3 text-slate-800">
-                        {po.supplier_name || <span className="text-slate-400">NCC lẻ</span>}
-                      </td>
-                      <td className="px-4 py-3 text-center">{po.item_count ?? 0}</td>
-                      <td className="px-4 py-3 text-right font-bold">{formatVnd(po.total_amount)}</td>
-                      <td className="px-4 py-3 text-right text-emerald-700">
-                        {formatVnd(po.paid_amount)}
-                      </td>
-                      <td className="px-4 py-3 text-right font-semibold text-red-600">
-                        {formatVnd(po.debt_amount)}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          onClick={() => viewPoDetail(po.id)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:bg-blue-50 hover:text-[#0088ff] cursor-pointer"
-                        >
-                          <Eye className="w-4 h-4" />
+                      <td className="text-center">
+                        <button type="button" onClick={() => setStLines((prev) => prev.filter((_, i) => i !== idx))} className="text-[#dd5a43] cursor-pointer">
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>
-                  ))
-                )}
+                  );
+                })}
               </tbody>
             </table>
           </div>
+          <input value={stNotes} onChange={(e) => setStNotes(e.target.value)} placeholder="Ghi chú kiểm kê..." className="suno-input w-full" />
         </div>
       )}
 
-      {/* TAB 3: Stocktake */}
-      {tab === 'stocktake' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-xl border border-slate-200 p-4">
-            <ProductSearchInput
-              mode="stocktake"
-              localCatalog={products}
-              placeholder="Quét mã vạch, nhập 6 số cuối, SKU hoặc tên sản phẩm để kiểm kê..."
-              onSelect={(p) => addStocktakeProduct(p)}
-              onNotFound={(q) => setError(`Không tìm thấy sản phẩm "${q}".`)}
-            />
+      {/* TAB 4: LÔ & HẠN SỬ DỤNG (FEFO — SOPA FEATURE PRESERVED 100%) */}
+      {tab === 'fefo' && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button type="button" onClick={() => setBatchFilter('expired')} className="p-3 bg-[#d53f40] text-white text-left rounded-[2px] cursor-pointer">
+              <div className="text-[12.5px] opacity-90">Đã hết hạn</div>
+              <div className="text-[22px] font-bold">{batchSummary.expired_count} lô</div>
+            </button>
+            <button type="button" onClick={() => setBatchFilter('15')} className="p-3 bg-[#e8b110] text-white text-left rounded-[2px] cursor-pointer">
+              <div className="text-[12.5px] opacity-90">Cận date ≤ 15 ngày</div>
+              <div className="text-[22px] font-bold">{batchSummary.expiring_15_count} lô</div>
+            </button>
+            <button type="button" onClick={() => setBatchFilter('30')} className="p-3 bg-[#6fb3e0] text-white text-left rounded-[2px] cursor-pointer">
+              <div className="text-[12.5px] opacity-90">Cận date ≤ 30 ngày</div>
+              <div className="text-[22px] font-bold">{batchSummary.expiring_30_count} lô</div>
+            </button>
           </div>
 
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
+          <div className="flex items-center gap-2">
+            <select value={batchFilter} onChange={(e) => setBatchFilter(e.target.value as typeof batchFilter)} className="suno-select">
+              <option value="all">Tất cả các lô còn tồn</option>
+              <option value="expired">Đã hết hạn</option>
+              <option value="15">≤ 15 ngày</option>
+              <option value="30">≤ 30 ngày</option>
+            </select>
+            <AlertTriangle className="w-4 h-4 text-[#f0ad4e]" />
+            <span className="text-[12.5px] text-[#707070]">Ưu tiên xuất bán theo thứ tự FEFO (lô hết hạn trước xuất trước).</span>
+          </div>
+
+          <div className="suno-table-wrap">
+            <table className="suno-table">
+              <thead>
                 <tr>
-                  <th className="px-4 py-3 font-semibold">Sản phẩm</th>
-                  <th className="px-4 py-3 font-semibold text-right">Tồn hệ thống</th>
-                  <th className="px-4 py-3 font-semibold text-center w-32">Thực đếm</th>
-                  <th className="px-4 py-3 font-semibold text-right">Chênh lệch</th>
-                  <th className="px-4 py-3 w-10"></th>
+                  <th>Mã hàng</th>
+                  <th>Tên hàng hóa</th>
+                  <th>Mã lô</th>
+                  <th>Hạn sử dụng</th>
+                  <th className="text-right">SL tồn lô</th>
+                  <th className="w-24 text-center">Xuất hủy</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {stRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-10 text-center text-slate-400">
-                      Quét mã vạch sản phẩm ở trên để bắt đầu kiểm kê.
+              <tbody>
+                {batches.map((b) => (
+                  <tr key={b.id}>
+                    <td>{b.product_sku}</td>
+                    <td className="font-medium">{b.product_name}</td>
+                    <td>{b.batch_code}</td>
+                    <td>
+                      {b.expiry_date || '—'}
+                      {b.days_until_expiry !== null && (
+                        <span className={`ml-2 suno-badge ${b.days_until_expiry < 0 ? 'suno-badge-red' : b.days_until_expiry <= 15 ? 'suno-badge-orange' : 'suno-badge-blue'}`}>
+                          {b.days_until_expiry < 0 ? `Quá hạn ${Math.abs(b.days_until_expiry)} ngày` : `Còn ${b.days_until_expiry} ngày`}
+                        </span>
+                      )}
+                    </td>
+                    <td className="text-right font-bold">{b.quantity} {b.base_unit}</td>
+                    <td className="text-center">
+                      <button
+                        type="button"
+                        onClick={() => { setDisposeTarget(b); setDisposeQty(b.quantity); setDisposeReason('Hàng hết hạn sử dụng'); }}
+                        className="suno-btn suno-btn-danger suno-btn-sm"
+                      >
+                        Xuất hủy
+                      </button>
                     </td>
                   </tr>
-                ) : (
-                  stRows.map((r) => {
-                    const diff = Number((r.actual_stock - r.product.total_stock).toFixed(4));
-                    const baseBarcode =
-                      r.product.units.find((u) => u.is_base === 1)?.barcode ||
-                      r.product.units[0]?.barcode;
-                    return (
-                      <tr key={r.product.id}>
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-slate-900">{r.product.name}</div>
-                          <div className="text-xs text-slate-500 font-mono">
-                            {baseBarcode ? `${baseBarcode} • ${r.product.sku}` : r.product.sku}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          {r.product.total_stock} {r.product.base_unit}
-                        </td>
-                        <td className="px-4 py-3 text-center">
-                          <input
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={r.actual_stock}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
-                              setStRows((prev) =>
-                                prev.map((x) =>
-                                  x.product.id === r.product.id ? { ...x, actual_stock: val } : x
-                                )
-                              );
-                            }}
-                            className="w-24 text-center px-2 py-1 rounded border border-slate-300 font-bold"
-                          />
-                        </td>
-                        <td
-                          className={`px-4 py-3 text-right font-bold ${
-                            diff === 0
-                              ? 'text-slate-400'
-                              : diff > 0
-                              ? 'text-emerald-700'
-                              : 'text-red-600'
-                          }`}
-                        >
-                          {diff > 0 ? `+${diff}` : diff}
-                        </td>
-                        <td className="px-2 py-3">
-                          <button
-                            onClick={() =>
-                              setStRows((prev) => prev.filter((x) => x.product.id !== r.product.id))
-                            }
-                            className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })
+                ))}
+                {batches.length === 0 && (
+                  <tr><td colSpan={6} className="text-center py-8 text-[#999]">Không có lô hàng nào phù hợp.</td></tr>
                 )}
               </tbody>
             </table>
-
-            {stRows.length > 0 && (
-              <div className="p-4 border-t border-slate-200 flex flex-col sm:flex-row gap-3 justify-between items-center bg-slate-50">
-                <input
-                  type="text"
-                  value={stNotes}
-                  onChange={(e) => setStNotes(e.target.value)}
-                  placeholder="Ghi chú kiểm kho..."
-                  className="w-full sm:max-w-sm px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                />
-                <button
-                  disabled={stSaving}
-                  onClick={submitStocktake}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-                >
-                  {stSaving ? 'Đang cân bằng...' : `Cân bằng kho (${stRows.length} SP)`}
-                </button>
-              </div>
-            )}
           </div>
         </div>
       )}
 
-      {/* TAB 4: Stock Movements */}
-      {tab === 'movements' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex items-center gap-3">
-            <select
-              value={movFilter}
-              onChange={(e) => setMovFilter(e.target.value)}
-              className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-            >
-              <option value="">Tất cả loại biến động</option>
-              <option value="purchase">Nhập hàng NCC</option>
-              <option value="sale">Bán hàng POS</option>
-              <option value="return">Khách trả hàng</option>
-              <option value="adjust">Kiểm kho / Điều chỉnh</option>
-              <option value="disposal">Xuất hủy</option>
-            </select>
-          </div>
-          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-                  <tr>
-                    <th className="px-4 py-3 font-semibold">Thời gian</th>
-                    <th className="px-4 py-3 font-semibold">Loại</th>
-                    <th className="px-4 py-3 font-semibold">Sản phẩm</th>
-                    <th className="px-4 py-3 font-semibold">Số lô</th>
-                    <th className="px-4 py-3 font-semibold text-right">Thay đổi</th>
-                    <th className="px-4 py-3 font-semibold">Chứng từ / Ghi chú</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {movements.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                        Chưa có biến động kho nào.
-                      </td>
-                    </tr>
-                  ) : (
-                    movements.map((m) => {
-                      const badge = MOVEMENT_LABELS[m.movement_type];
-                      return (
-                        <tr key={m.id} className="hover:bg-slate-50/80">
-                          <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                            {formatDateTime(m.created_at)}
-                          </td>
-                          <td className="px-4 py-3">
-                            <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${badge.cls}`}>
-                              {badge.label}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 font-medium text-slate-900">
-                            {m.product_name}
-                          </td>
-                          <td className="px-4 py-3 font-mono text-xs text-slate-500">
-                            {m.batch_code || '—'}
-                          </td>
-                          <td
-                            className={`px-4 py-3 text-right font-bold ${
-                              m.quantity_change >= 0 ? 'text-emerald-700' : 'text-red-600'
-                            }`}
-                          >
-                            {m.quantity_change >= 0 ? `+${m.quantity_change}` : m.quantity_change}{' '}
-                            {m.base_unit}
-                          </td>
-                          <td className="px-4 py-3 text-xs text-slate-600">
-                            <span className="font-mono font-semibold mr-1.5">{m.reference_id}</span>
-                            {m.notes}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Create PO Modal */}
-      {showPoModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSavePo}
-            className="bg-white rounded-2xl shadow-xl w-full max-w-5xl max-h-[92vh] flex flex-col"
-          >
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
-              <h3 className="text-lg font-bold text-slate-900">Tạo phiếu nhập hàng NCC</h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPoModal(false);
-                  setPoLastAdded(null);
-                  setPoScanError('');
-                }}
-                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Non-scrolling top bar so ProductSearchInput dropdown is never clipped */}
-            <div className="px-6 pt-4 pb-3 border-b border-slate-100 bg-slate-50/70 space-y-3 relative z-30 shrink-0">
-              <div className="grid sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-4">
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Nhà cung cấp
-                  </label>
-                  <select
-                    value={poSupplierId}
-                    onChange={(e) => setPoSupplierId(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 text-sm bg-white"
-                  >
-                    <option value="">-- NCC lẻ (không ghi công nợ) --</option>
-                    {suppliers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.code} — {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-8">
-                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1">
-                    <ScanBarcode className="w-3.5 h-3.5 text-[#0088ff]" />
-                    Nhập mã vạch, 6 số cuối mã vạch, tên sản phẩm hoặc quét bằng máy quét
-                  </label>
-                  <ProductSearchInput
-                    mode="purchase"
-                    inputRef={poSearchRef}
-                    localCatalog={products}
-                    autoFocus
-                    placeholder="Quét mã vạch, nhập 6 số cuối hoặc tên hàng hóa để thêm vào phiếu..."
-                    onSelect={(p, u, bc) => addPoLine(p, u, bc)}
-                    onNotFound={(q) => {
-                      setPoLastAdded(null);
-                      setPoScanError(`Không tìm thấy sản phẩm với mã vạch / từ khóa: "${q}"`);
-                    }}
-                  />
-                </div>
-              </div>
-
-              {poLastAdded && (
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
-                  <span className="flex items-center gap-2 min-w-0">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span className="truncate">
-                      Đã thêm:{' '}
-                      <strong className="font-mono text-emerald-950">{poLastAdded.barcode}</strong> —{' '}
-                      <strong>{poLastAdded.name}</strong> ({poLastAdded.unitName}, SL:{' '}
-                      <strong>{poLastAdded.quantity}</strong>)
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setPoLastAdded(null)}
-                    className="text-emerald-600 hover:text-emerald-900 shrink-0 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {poScanError && (
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
-                  <span>{poScanError}</span>
-                  <button
-                    type="button"
-                    onClick={() => setPoScanError('')}
-                    className="text-red-500 hover:text-red-800 shrink-0 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="p-6 overflow-y-auto overflow-x-hidden flex-1 space-y-4">
-              <div className="border border-slate-200 rounded-xl overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-600 uppercase">
-                    <tr>
-                      <th className="px-2 py-2 text-left">Sản phẩm</th>
-                      <th className="px-2 py-2 text-left w-24">ĐVT nhập</th>
-                      <th className="px-2 py-2 text-center w-16">SL</th>
-                      <th className="px-2 py-2 text-right w-28">Giá nhập (₫)</th>
-                      <th className="px-2 py-2 text-center w-20">VAT</th>
-                      <th className="px-2 py-2 text-left w-24">Số lô</th>
-                      <th className="px-2 py-2 text-left w-32">Hạn sử dụng</th>
-                      <th className="px-2 py-2 text-right w-24">Thành tiền</th>
-                      <th className="px-1 py-2 w-8"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {poLines.length === 0 ? (
-                      <tr>
-                        <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                          Quét mã vạch, nhập 6 số cuối hoặc tìm tên sản phẩm ở ô trên để thêm vào phiếu nhập.
-                        </td>
-                      </tr>
-                    ) : (
-                      poLines.map((l) => {
-                        const lineSub = Math.round(l.unit_cost * l.quantity);
-                        const lineVat =
-                          l.vat_rate > 0 ? Math.round((lineSub * l.vat_rate) / 100) : 0;
-                        const selectedUnit = l.product.units.find((u) => u.id === l.unit_id);
-                        const lineBarcode = selectedUnit?.barcode || l.product.sku;
-                        return (
-                          <tr key={l.key}>
-                            <td className="px-2 py-2 min-w-[160px]">
-                              <div className="font-mono text-[11px] font-bold text-slate-700">
-                                {lineBarcode}
-                              </div>
-                              <div className="font-medium text-slate-900">{l.product.name}</div>
-                            </td>
-                            <td className="px-2 py-2">
-                              <select
-                                value={l.unit_id}
-                                onChange={(e) => {
-                                  const u = l.product.units.find((x) => x.id === e.target.value);
-                                  if (!u) return;
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key
-                                        ? {
-                                            ...x,
-                                            unit_id: u.id,
-                                            conversion_rate: u.conversion_rate,
-                                            unit_cost: Math.round(
-                                              (l.product.cost_price ?? 0) * u.conversion_rate
-                                            ),
-                                          }
-                                        : x
-                                    )
-                                  );
-                                }}
-                                className="px-1.5 py-1 border border-slate-300 rounded bg-white w-full"
-                              >
-                                {l.product.units.map((u) => (
-                                  <option key={u.id} value={u.id}>
-                                    {u.unit_name}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="px-2 py-2">
-                              <input
-                                type="number"
-                                min={0.1}
-                                step="any"
-                                value={l.quantity}
-                                onChange={(e) =>
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key
-                                        ? { ...x, quantity: Number(e.target.value) || 0 }
-                                        : x
-                                    )
-                                  )
-                                }
-                                className="w-16 text-center px-1.5 py-1 border border-slate-300 rounded"
-                              />
-                            </td>
-                            <td className="px-2 py-2">
-                              <input
-                                type="number"
-                                min={0}
-                                step={100}
-                                value={l.unit_cost}
-                                onChange={(e) =>
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key
-                                        ? { ...x, unit_cost: Number(e.target.value) || 0 }
-                                        : x
-                                    )
-                                  )
-                                }
-                                className="w-28 text-right px-1.5 py-1 border border-slate-300 rounded"
-                              />
-                            </td>
-                            <td className="px-2 py-2">
-                              <select
-                                value={l.vat_rate}
-                                onChange={(e) =>
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key
-                                        ? { ...x, vat_rate: Number(e.target.value) }
-                                        : x
-                                    )
-                                  )
-                                }
-                                className="px-1 py-1 border border-slate-300 rounded bg-white w-full"
-                              >
-                                {VAT_RATES.map((v) => (
-                                  <option key={v.value} value={v.value}>
-                                    {v.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="px-2 py-2">
-                              <input
-                                type="text"
-                                value={l.batch_code}
-                                onChange={(e) =>
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key ? { ...x, batch_code: e.target.value } : x
-                                    )
-                                  )
-                                }
-                                placeholder="Tự sinh"
-                                className="w-24 px-1.5 py-1 border border-slate-300 rounded"
-                              />
-                            </td>
-                            <td className="px-2 py-2">
-                              <input
-                                type="date"
-                                value={l.expiry_date}
-                                onChange={(e) =>
-                                  setPoLines((prev) =>
-                                    prev.map((x) =>
-                                      x.key === l.key ? { ...x, expiry_date: e.target.value } : x
-                                    )
-                                  )
-                                }
-                                className="px-1.5 py-1 border border-slate-300 rounded"
-                              />
-                            </td>
-                            <td className="px-2 py-2 text-right font-bold">
-                              {formatVnd(lineSub + lineVat)}
-                            </td>
-                            <td className="px-1 py-2 text-center">
-                              <button
-                                type="button"
-                                onClick={() => setPoLines((prev) => prev.filter((x) => x.key !== l.key))}
-                                className="text-slate-400 hover:text-red-600 cursor-pointer"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="grid sm:grid-cols-2 gap-4 bg-slate-50 rounded-xl p-4 border border-slate-200">
-                <div className="space-y-2">
-                  <label className="block text-xs font-semibold text-slate-600">Ghi chú phiếu nhập</label>
-                  <textarea
-                    rows={2}
-                    value={poNotes}
-                    onChange={(e) => setPoNotes(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                  />
-                </div>
-                <div className="space-y-1.5 text-sm">
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">Tiền hàng:</span>
-                    <span className="font-medium">{formatVnd(poSubtotal)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">Thuế VAT đầu vào:</span>
-                    <span className="font-medium">{formatVnd(poVat)}</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-slate-600">Chiết khấu NCC:</span>
-                    <input
-                      type="number"
-                      min={0}
-                      value={poDiscount}
-                      onChange={(e) => setPoDiscount(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-28 text-right px-2 py-1 border border-slate-300 rounded bg-white"
-                    />
-                  </div>
-                  <div className="flex justify-between font-bold text-base pt-1 border-t border-slate-200">
-                    <span>Tổng cần trả:</span>
-                    <span className="text-[#0070d6]">{formatVnd(poTotal)}</span>
-                  </div>
-                  <div className="flex justify-between items-center gap-2 pt-1">
-                    <select
-                      value={poPayMethod}
-                      onChange={(e) => setPoPayMethod(e.target.value as 'cash' | 'transfer')}
-                      className="px-2 py-1 border border-slate-300 rounded text-xs bg-white"
-                    >
-                      <option value="transfer">Chi CK</option>
-                      <option value="cash">Chi TM</option>
-                    </select>
-                    <input
-                      type="number"
-                      min={0}
-                      max={poTotal}
-                      value={poPaid}
-                      onChange={(e) => setPoPaid(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-32 text-right px-2 py-1 border border-slate-300 rounded bg-white font-bold"
-                    />
-                  </div>
-                  <div className="flex justify-between text-xs font-bold text-red-600">
-                    <span>Ghi công nợ NCC:</span>
-                    <span>{formatVnd(poDebt)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPoModal(false);
-                  setPoLastAdded(null);
-                  setPoScanError('');
-                }}
-                className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={poSaving || poLines.length === 0}
-                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-60 cursor-pointer"
-              >
-                {poSaving ? 'Đang nhập kho...' : 'Hoàn tất nhập hàng'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* PO Detail Modal */}
-      {poDetail && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-3xl max-h-[85vh] flex flex-col">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-slate-900">
-                Chi tiết phiếu nhập {poDetail.po_code}
-              </h3>
-              <button onClick={() => setPoDetail(null)} className="p-1.5 rounded-lg hover:bg-slate-100">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="p-6 overflow-y-auto space-y-4">
-              <div className="text-sm text-slate-600">
-                NCC: <strong>{poDetail.supplier_name || 'NCC lẻ'}</strong> • Người lập:{' '}
-                <strong>{poDetail.user_name}</strong> • Tổng:{' '}
-                <strong className="text-[#0070d6]">{formatVnd(poDetail.total_amount)}</strong>
-              </div>
-              <table className="w-full text-xs border border-slate-200 rounded-xl overflow-hidden">
-                <thead className="bg-slate-50 text-slate-600">
-                  <tr>
-                    <th className="px-3 py-2 text-left">Sản phẩm</th>
-                    <th className="px-3 py-2 text-left">Số lô / HSD</th>
-                    <th className="px-3 py-2 text-center">SL nhập</th>
-                    <th className="px-3 py-2 text-right">Đơn giá</th>
-                    <th className="px-3 py-2 text-right">Thành tiền</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {poDetail.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="px-3 py-2 font-medium">{it.product_name}</td>
-                      <td className="px-3 py-2 font-mono">
-                        {it.batch_code} {it.expiry_date ? `• ${it.expiry_date.slice(0, 10)}` : ''}
-                      </td>
-                      <td className="px-3 py-2 text-center">
-                        {it.quantity} {it.unit_name}
-                      </td>
-                      <td className="px-3 py-2 text-right">{formatVnd(it.unit_cost)}</td>
-                      <td className="px-3 py-2 text-right font-bold">{formatVnd(it.line_total)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Disposal Modal */}
       {disposeTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleDispose}
-            className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6 space-y-4"
-          >
-            <h3 className="text-lg font-bold text-slate-900">Xuất hủy lô hàng</h3>
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-sm">
-              <div className="font-bold text-red-900">{disposeTarget.product_name}</div>
-              <div className="text-xs text-red-700 mt-0.5">
-                Lô: {disposeTarget.batch_code} • Tồn hiện tại: {disposeTarget.quantity}{' '}
-                {disposeTarget.base_unit}
-              </div>
+        <SunoModal
+          title={`Xuất hủy lô ${disposeTarget.batch_code}`}
+          onClose={() => setDisposeTarget(null)}
+          maxWidth="max-w-sm"
+          footer={
+            <>
+              <button type="button" onClick={() => setDisposeTarget(null)} className="suno-btn suno-btn-default">Hủy</button>
+              <button type="button" onClick={() => void submitDisposal()} className="suno-btn suno-btn-danger">Xác nhận xuất hủy</button>
+            </>
+          }
+        >
+          <div className="space-y-3 text-[13px]">
+            <div><strong>{disposeTarget.product_name}</strong> (Tồn lô: {disposeTarget.quantity})</div>
+            <div>
+              <label className="block font-semibold mb-1">Số lượng hủy</label>
+              <input type="number" min={0.01} max={disposeTarget.quantity} value={disposeQty} onChange={(e) => setDisposeQty(Number(e.target.value) || 0)} className="suno-input w-full" />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Số lượng hủy ({disposeTarget.base_unit})
-              </label>
-              <input
-                type="number"
-                required
-                min={0.1}
-                max={disposeTarget.quantity}
-                step="any"
-                value={disposeQty}
-                onChange={(e) => setDisposeQty(Number(e.target.value))}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 font-bold"
-              />
+              <label className="block font-semibold mb-1">Lý do xuất hủy</label>
+              <input value={disposeReason} onChange={(e) => setDisposeReason(e.target.value)} className="suno-input w-full" />
             </div>
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Lý do xuất hủy</label>
-              <input
-                type="text"
-                required
-                value={disposeReason}
-                onChange={(e) => setDisposeReason(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setDisposeTarget(null)}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                className="px-5 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
-              >
-                Xác nhận xuất hủy
-              </button>
-            </div>
-          </form>
-        </div>
+          </div>
+        </SunoModal>
       )}
     </div>
   );

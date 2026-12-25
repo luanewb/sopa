@@ -6,6 +6,14 @@ import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const usersRoutes = new Hono<AppEnv>();
 
+// Brief list accessible to authenticated users for inline table filters
+usersRoutes.get('/list-brief', requireAuth, async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, full_name, role, is_active FROM users ORDER BY full_name COLLATE NOCASE ASC'
+  ).all<{ id: string; full_name: string; role: string; is_active: number }>();
+  return c.json({ users: results });
+});
+
 usersRoutes.use('*', requireAuth, requireRole('admin'));
 
 const createUserSchema = z.object({

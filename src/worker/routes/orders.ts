@@ -7,6 +7,7 @@ import type {
   StoreSettings,
   UserRole,
 } from '../../shared/types';
+import { logAudit } from '../lib/audit';
 import { compactDateKey, getVietnamDateKey, getVietnamDayRangeUtc } from '../lib/dates';
 import { issueEinvoice } from '../lib/einvoice';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
@@ -126,14 +127,22 @@ const createOrderSchema = z.object({
   paid_transfer: z.coerce.number().int().min(0).optional().default(0),
   paid_card: z.coerce.number().int().min(0).optional().default(0),
   notes: z.string().trim().max(400).optional().default(''),
+  order_channel: z.enum(['pos', 'online', 'supplier_return']).optional().default('pos'),
+  workflow_status: z.enum(['draft', 'ordered', 'confirmed', 'shipping', 'completed']).optional().default('completed'),
 });
 
 ordersRoutes.get('/', async (c) => {
   const q = (c.req.query('q') ?? '').trim();
   const type = (c.req.query('type') ?? 'all').trim();
+  const channel = (c.req.query('channel') ?? 'all').trim();
+  const filter = (c.req.query('filter') ?? 'all').trim();
+  const cashierId = (c.req.query('cashier_id') ?? '').trim();
+  const workflowStatus = (c.req.query('workflow_status') ?? '').trim();
   const from = (c.req.query('from') ?? '').trim();
   const to = (c.req.query('to') ?? '').trim();
-  const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+  const offset = (page - 1) * limit;
 
   const where: string[] = [];
   const params: (string | number)[] = [];
@@ -142,17 +151,33 @@ ordersRoutes.get('/', async (c) => {
     where.push('o.order_type = ?');
     params.push(type);
   }
-
+  if (channel === 'pos' || channel === 'online' || channel === 'supplier_return') {
+    where.push('o.order_channel = ?');
+    params.push(channel);
+  }
+  if (filter === 'deleted') {
+    where.push("(o.status = 'cancelled' OR o.workflow_status = 'cancelled')");
+  } else if (filter === 'debt') {
+    where.push('o.debt_amount > 0');
+  } else if (filter === 'supplier_return') {
+    where.push("o.order_channel = 'supplier_return'");
+  }
+  if (cashierId) {
+    where.push('o.user_id = ?');
+    params.push(cashierId);
+  }
+  if (workflowStatus) {
+    where.push('o.workflow_status = ?');
+    params.push(workflowStatus);
+  }
   if (from) {
     where.push('o.created_at >= ?');
     params.push(getVietnamDayRangeUtc(from).startIso);
   }
-
   if (to) {
     where.push('o.created_at < ?');
     params.push(getVietnamDayRangeUtc(to).endIso);
   }
-
   if (q) {
     const like = `%${q}%`;
     where.push('(o.order_code LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)');
@@ -161,36 +186,68 @@ ordersRoutes.get('/', async (c) => {
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-  const { results } = await c.env.DB.prepare(
-    `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name
-     FROM orders o
-     LEFT JOIN customers c ON c.id = o.customer_id
-     LEFT JOIN users u ON u.id = o.user_id
-     ${whereClause}
-     ORDER BY o.created_at DESC
-     LIMIT ?`
-  )
-    .bind(...params, limit)
-    .all<Order>();
+  const [listRes, summaryRow, breakdownRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name
+       FROM orders o
+       LEFT JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN users u ON u.id = o.user_id
+       ${whereClause}
+       ORDER BY o.created_at DESC
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...params, limit, offset)
+      .all<Order>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as total_count,
+              SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN 1 ELSE 0 END) as sale_count,
+              SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN 1 ELSE 0 END) as return_count,
+              COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN o.total_amount ELSE 0 END), 0) as total_sales,
+              COALESCE(SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN o.total_amount ELSE 0 END), 0) as total_returns,
+              COALESCE(SUM(CASE WHEN o.status != 'cancelled' THEN o.debt_amount ELSE 0 END), 0) as total_debt
+       FROM orders o
+       LEFT JOIN customers c ON c.id = o.customer_id
+       ${whereClause}`
+    )
+      .bind(...params)
+      .first<{
+        total_count: number;
+        sale_count: number | null;
+        return_count: number | null;
+        total_sales: number;
+        total_returns: number;
+        total_debt: number;
+      }>(),
+    c.env.DB.prepare(
+      `SELECT o.order_channel, o.workflow_status, COUNT(*) as cnt
+       FROM orders o
+       LEFT JOIN customers c ON c.id = o.customer_id
+       ${whereClause}
+       GROUP BY o.order_channel, o.workflow_status`
+    )
+      .bind(...params)
+      .all<{ order_channel: string; workflow_status: string; cnt: number }>(),
+  ]);
 
-  const summary = {
-    sale_count: 0,
-    return_count: 0,
-    total_sales: 0,
-    total_returns: 0,
-  };
-  for (const o of results) {
-    if (o.status === 'cancelled') continue;
-    if (o.order_type === 'sale') {
-      summary.sale_count++;
-      summary.total_sales += o.total_amount;
-    } else {
-      summary.return_count++;
-      summary.total_returns += o.total_amount;
-    }
+  const breakdown: Record<string, number> = {};
+  for (const r of breakdownRes.results) {
+    breakdown[`${r.order_channel}:${r.workflow_status}`] = r.cnt;
   }
 
-  return c.json({ orders: results, summary });
+  return c.json({
+    orders: listRes.results,
+    total: summaryRow?.total_count ?? 0,
+    page,
+    limit,
+    summary: {
+      sale_count: summaryRow?.sale_count ?? 0,
+      return_count: summaryRow?.return_count ?? 0,
+      total_sales: summaryRow?.total_sales ?? 0,
+      total_returns: summaryRow?.total_returns ?? 0,
+      total_debt: summaryRow?.total_debt ?? 0,
+      breakdown,
+    },
+  });
 });
 
 ordersRoutes.get('/:id', async (c) => {
@@ -354,22 +411,27 @@ ordersRoutes.post('/', async (c) => {
   }
 
   const totalPaid = data.paid_cash + nonCash;
+  const isCompletedNow = data.workflow_status === 'completed';
   let changeAmount = 0;
   let debtAmount = 0;
-  if (totalPaid >= totalAmount) {
-    changeAmount = totalPaid - totalAmount;
-  } else {
-    debtAmount = totalAmount - totalPaid;
-    if (!customer) {
-      return c.json(
-        { error: 'Vui lòng chọn khách hàng khi thanh toán thiếu (ghi công nợ).' },
-        400
-      );
+  if (isCompletedNow) {
+    if (totalPaid >= totalAmount) {
+      changeAmount = totalPaid - totalAmount;
+    } else {
+      debtAmount = totalAmount - totalPaid;
+      if (!customer) {
+        return c.json(
+          { error: 'Vui lòng chọn khách hàng khi thanh toán thiếu (ghi công nợ).' },
+          400
+        );
+      }
     }
+  } else {
+    debtAmount = Math.max(0, totalAmount - totalPaid);
   }
 
   const pointsEarned =
-    customer && pointsEarnRate > 0 ? Math.floor(totalAmount / pointsEarnRate) : 0;
+    isCompletedNow && customer && pointsEarnRate > 0 ? Math.floor(totalAmount / pointsEarnRate) : 0;
 
   const orderId = crypto.randomUUID();
   const orderCode = await generateOrderCode(c.env.DB, 'HD');
@@ -382,8 +444,8 @@ ordersRoutes.post('/', async (c) => {
         id, order_code, order_type, original_order_id, customer_id, user_id, shift_id,
         subtotal, discount_amount, points_used, points_discount, vat_amount, total_amount,
         paid_cash, paid_transfer, paid_card, change_amount, debt_amount, points_earned,
-        status, notes, created_at
-      ) VALUES (?, ?, 'sale', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`
+        status, order_channel, workflow_status, notes, created_at
+      ) VALUES (?, ?, 'sale', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)`
     ).bind(
       orderId,
       orderCode,
@@ -402,10 +464,53 @@ ordersRoutes.post('/', async (c) => {
       changeAmount,
       debtAmount,
       pointsEarned,
+      data.order_channel,
+      data.workflow_status,
       data.notes,
       now
     ),
   ];
+
+  // For draft / online non-completed orders, save items only without deducting inventory
+  if (!isCompletedNow) {
+    for (const it of preparedItems) {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO order_items (
+            id, order_id, product_id, unit_id, unit_name, conversion_rate,
+            quantity, base_quantity, unit_price, cost_price, discount_amount,
+            vat_rate, vat_amount, line_total, batch_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+        ).bind(
+          crypto.randomUUID(),
+          orderId,
+          it.product_id,
+          it.unit_id,
+          it.unit_name,
+          it.conversion_rate,
+          it.quantity,
+          it.base_quantity,
+          it.unit_price,
+          it.cost_price,
+          it.discount_amount,
+          it.vat_rate,
+          it.vat_amount,
+          it.line_total
+        )
+      );
+    }
+    await c.env.DB.batch(stmts);
+    await logAudit(c.env.DB, user, 'Đơn hàng', 'Tạo đơn tạm/đặt', `Tạo ${orderCode} (${data.workflow_status})`);
+    const detail = await loadOrderDetail(c.env.DB, orderId, user.role);
+    return c.json({ order: detail, message: `Đã lưu đơn ${orderCode}.` }, 201);
+  }
+
+  // Update last_sold_at for sold products (helps slow-moving inventory report)
+  for (const it of preparedItems) {
+    stmts.push(
+      c.env.DB.prepare('UPDATE products SET last_sold_at = ? WHERE id = ?').bind(now, it.product_id)
+    );
+  }
 
   // Deduct inventory batches via FEFO
   for (const it of preparedItems) {
@@ -560,9 +665,56 @@ ordersRoutes.post('/', async (c) => {
   }
 
   await c.env.DB.batch(stmts);
+  await logAudit(c.env.DB, user, 'Đơn hàng', 'Bán hàng', `Hoàn thành hóa đơn ${orderCode}: ${totalAmount.toLocaleString('vi-VN')}đ`);
 
   const detail = await loadOrderDetail(c.env.DB, orderId, user.role);
   return c.json({ order: detail, message: `Đã tạo hóa đơn ${orderCode}.` }, 201);
+});
+
+ordersRoutes.patch('/:id/status', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .object({
+      workflow_status: z.enum(['draft', 'ordered', 'confirmed', 'shipping', 'completed', 'cancelled']),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Trạng thái không hợp lệ.' }, 400);
+  }
+  const existing = await c.env.DB.prepare('SELECT id, order_code, workflow_status, status FROM orders WHERE id = ?')
+    .bind(id)
+    .first<{ id: string; order_code: string; workflow_status: string; status: string }>();
+  if (!existing) {
+    return c.json({ error: 'Không tìm thấy đơn hàng.' }, 404);
+  }
+  const nextStatus = parsed.data.workflow_status === 'cancelled' ? 'cancelled' : existing.status;
+  await c.env.DB.prepare('UPDATE orders SET workflow_status = ?, status = ? WHERE id = ?')
+    .bind(parsed.data.workflow_status, nextStatus, id)
+    .run();
+  await logAudit(
+    c.env.DB,
+    user,
+    'Đơn hàng',
+    'Đổi trạng thái',
+    `${existing.order_code}: ${existing.workflow_status} → ${parsed.data.workflow_status}`
+  );
+  const updated = await loadOrderDetail(c.env.DB, id, user.role);
+  return c.json({ order: updated, message: 'Đã cập nhật trạng thái đơn hàng.' });
+});
+
+ordersRoutes.patch('/:id/notes', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z.object({ notes: z.string().trim().max(500) }).safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Ghi chú không hợp lệ.' }, 400);
+  }
+  await c.env.DB.prepare('UPDATE orders SET notes = ? WHERE id = ?').bind(parsed.data.notes, id).run();
+  const updated = await loadOrderDetail(c.env.DB, id, user.role);
+  return c.json({ order: updated, message: 'Đã lưu ghi chú.' });
 });
 
 const returnOrderSchema = z.object({

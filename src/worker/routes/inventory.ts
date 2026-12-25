@@ -6,8 +6,12 @@ import type {
   PurchaseOrderDetail,
   PurchaseOrderItem,
   StockMovement,
+  StocktakeDetail,
+  StocktakeItem,
+  StocktakeSession,
 } from '../../shared/types';
-import { compactDateKey, getVietnamDateKey } from '../lib/dates';
+import { logAudit } from '../lib/audit';
+import { compactDateKey, getVietnamDateKey, getVietnamDayRangeUtc } from '../lib/dates';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const inventoryRoutes = new Hono<AppEnv>();
@@ -74,7 +78,13 @@ async function generatePcCode(db: D1Database): Promise<string> {
 inventoryRoutes.get('/purchase-orders', async (c) => {
   const q = (c.req.query('q') ?? '').trim();
   const supplierId = (c.req.query('supplier_id') ?? '').trim();
-  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+  const userId = (c.req.query('user_id') ?? '').trim();
+  const filter = (c.req.query('filter') ?? 'all').trim();
+  const from = (c.req.query('from') ?? '').trim();
+  const to = (c.req.query('to') ?? '').trim();
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+  const offset = (page - 1) * limit;
 
   const where: string[] = [];
   const params: (string | number)[] = [];
@@ -83,6 +93,27 @@ inventoryRoutes.get('/purchase-orders', async (c) => {
     where.push('po.supplier_id = ?');
     params.push(supplierId);
   }
+  if (userId) {
+    where.push('po.user_id = ?');
+    params.push(userId);
+  }
+  if (filter === 'deleted') {
+    where.push("po.status = 'cancelled'");
+  } else if (filter === 'debt') {
+    where.push('po.debt_amount > 0');
+  } else if (filter === 'draft') {
+    where.push("po.status = 'draft'");
+  } else if (filter === 'missing_cost') {
+    where.push('po.total_amount <= 0');
+  }
+  if (from) {
+    where.push('po.created_at >= ?');
+    params.push(getVietnamDayRangeUtc(from).startIso);
+  }
+  if (to) {
+    where.push('po.created_at < ?');
+    params.push(getVietnamDayRangeUtc(to).endIso);
+  }
   if (q) {
     const like = `%${q}%`;
     where.push('(po.po_code LIKE ? OR s.name LIKE ?)');
@@ -90,20 +121,390 @@ inventoryRoutes.get('/purchase-orders', async (c) => {
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const { results } = await c.env.DB.prepare(
-    `SELECT po.*, s.name as supplier_name, u.full_name as user_name,
-            (SELECT COUNT(*) FROM purchase_order_items poi WHERE poi.purchase_order_id = po.id) as item_count
-     FROM purchase_orders po
-     LEFT JOIN suppliers s ON s.id = po.supplier_id
-     LEFT JOIN users u ON u.id = po.user_id
-     ${whereClause}
-     ORDER BY po.created_at DESC
-     LIMIT ?`
-  )
-    .bind(...params, limit)
-    .all<PurchaseOrder>();
+  const [listRes, sumRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT po.*, s.name as supplier_name, u.full_name as user_name,
+              (SELECT COUNT(*) FROM purchase_order_items poi WHERE poi.purchase_order_id = po.id) as item_count,
+              COALESCE((SELECT SUM(poi.quantity) FROM purchase_order_items poi WHERE poi.purchase_order_id = po.id), 0) as total_qty
+       FROM purchase_orders po
+       LEFT JOIN suppliers s ON s.id = po.supplier_id
+       LEFT JOIN users u ON u.id = po.user_id
+       ${whereClause}
+       ORDER BY po.created_at DESC
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...params, limit, offset)
+      .all<PurchaseOrder & { total_qty: number }>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as total_count,
+              COALESCE(SUM(po.total_amount), 0) as total_amount,
+              COALESCE(SUM(po.debt_amount), 0) as total_debt
+       FROM purchase_orders po
+       LEFT JOIN suppliers s ON s.id = po.supplier_id
+       ${whereClause}`
+    )
+      .bind(...params)
+      .first<{ total_count: number; total_amount: number; total_debt: number }>(),
+  ]);
 
-  return c.json({ purchase_orders: results });
+  return c.json({
+    purchase_orders: listRes.results,
+    total: sumRow?.total_count ?? 0,
+    total_amount: sumRow?.total_amount ?? 0,
+    total_debt: sumRow?.total_debt ?? 0,
+    page,
+    limit,
+  });
+});
+
+inventoryRoutes.get('/stock-summary', async (c) => {
+  const q = (c.req.query('q') ?? '').trim();
+  const categoryId = (c.req.query('category_id') ?? '').trim();
+  const brand = (c.req.query('brand') ?? '').trim();
+  const stockFilter = (c.req.query('stock_filter') ?? 'in_stock').trim();
+  const status = (c.req.query('status') ?? 'active').trim();
+  const sortBy = (c.req.query('sort_by') ?? 'name').trim();
+  const sortDir = c.req.query('sort_dir') === 'desc' ? 'DESC' : 'ASC';
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+  const offset = (page - 1) * limit;
+
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+
+  if (status === 'active') where.push('p.is_active = 1');
+  else if (status === 'inactive') where.push('p.is_active = 0');
+
+  if (categoryId === '__none__') where.push('p.category_id IS NULL');
+  else if (categoryId) {
+    where.push('p.category_id = ?');
+    params.push(categoryId);
+  }
+  if (brand) {
+    where.push('p.brand = ?');
+    params.push(brand);
+  }
+  if (q) {
+    where.push('(p.name LIKE ? OR p.sku LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`);
+  }
+  if (stockFilter === 'in_stock') where.push('p.stock_qty > 0');
+  else if (stockFilter === 'out_of_stock') where.push('p.stock_qty <= 0');
+  else if (stockFilter === 'low_stock') where.push('p.stock_qty > 0 AND p.stock_qty <= p.min_stock');
+  else if (stockFilter === 'over_stock') where.push('p.max_stock > 0 AND p.stock_qty > p.max_stock');
+  else if (stockFilter === 'slow_moving') {
+    const cutoff = new Date(Date.now() - 60 * 86400 * 1000).toISOString();
+    where.push('p.stock_qty > 0 AND (p.last_sold_at IS NULL OR p.last_sold_at < ?) AND p.created_at < ?');
+    params.push(cutoff, cutoff);
+  }
+
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const orderCol =
+    sortBy === 'stock'
+      ? `p.stock_qty ${sortDir}`
+      : sortBy === 'cost_value'
+      ? `(p.stock_qty * p.cost_price) ${sortDir}`
+      : sortBy === 'sell_value'
+      ? `(p.stock_qty * COALESCE((SELECT sell_price FROM product_units pu WHERE pu.product_id = p.id AND pu.is_base = 1 LIMIT 1), 0)) ${sortDir}`
+      : `p.name COLLATE NOCASE ${sortDir}`;
+
+  const [kpiRow, listRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COUNT(*) as total_count,
+              COALESCE(SUM(CASE WHEN p.stock_qty > 0 THEN p.stock_qty ELSE 0 END), 0) as total_qty,
+              COALESCE(SUM(CASE WHEN p.stock_qty > 0 THEN p.stock_qty * p.cost_price ELSE 0 END), 0) as total_cost_value,
+              COALESCE(SUM(CASE WHEN p.stock_qty > 0 THEN p.stock_qty * COALESCE((SELECT sell_price FROM product_units pu WHERE pu.product_id = p.id AND pu.is_base = 1 LIMIT 1), 0) ELSE 0 END), 0) as total_sell_value
+       FROM products p
+       ${whereClause}`
+    )
+      .bind(...params)
+      .first<{
+        total_count: number;
+        total_qty: number;
+        total_cost_value: number;
+        total_sell_value: number;
+      }>(),
+    c.env.DB.prepare(
+      `SELECT p.id, p.sku, p.name, p.base_unit, p.stock_qty, p.cost_price,
+              COALESCE((SELECT sell_price FROM product_units pu WHERE pu.product_id = p.id AND pu.is_base = 1 LIMIT 1), 0) as sell_price,
+              (p.stock_qty * p.cost_price) as cost_value,
+              (p.stock_qty * COALESCE((SELECT sell_price FROM product_units pu WHERE pu.product_id = p.id AND pu.is_base = 1 LIMIT 1), 0)) as sell_value
+       FROM products p
+       ${whereClause}
+       ORDER BY ${orderCol}
+       LIMIT ? OFFSET ?`
+    )
+      .bind(...params, limit, offset)
+      .all(),
+  ]);
+
+  return c.json({
+    date: getVietnamDateKey(),
+    total: kpiRow?.total_count ?? 0,
+    total_qty: Math.round(kpiRow?.total_qty ?? 0),
+    total_cost_value: Math.round(kpiRow?.total_cost_value ?? 0),
+    total_sell_value: Math.round(kpiRow?.total_sell_value ?? 0),
+    items: listRes.results,
+    page,
+    limit,
+  });
+});
+
+inventoryRoutes.get('/in-out-stock', async (c) => {
+  const today = getVietnamDateKey();
+  const from = (c.req.query('from') ?? `${today.slice(0, 7)}-01`).slice(0, 10);
+  const to = (c.req.query('to') ?? today).slice(0, 10);
+  const q = (c.req.query('q') ?? '').trim();
+  const categoryId = (c.req.query('category_id') ?? '').trim();
+  const brand = (c.req.query('brand') ?? '').trim();
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') ?? 25) || 25));
+  const offset = (page - 1) * limit;
+
+  const startIso = getVietnamDayRangeUtc(from).startIso;
+  const endIso = getVietnamDayRangeUtc(to).endIso;
+
+  const where: string[] = ['p.is_active = 1'];
+  const params: (string | number)[] = [];
+  if (q) {
+    where.push('(p.name LIKE ? OR p.sku LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`);
+  }
+  if (categoryId) {
+    where.push('p.category_id = ?');
+    params.push(categoryId);
+  }
+  if (brand) {
+    where.push('p.brand = ?');
+    params.push(brand);
+  }
+  const whereClause = `WHERE ${where.join(' AND ')}`;
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT p.id, p.sku, p.name, p.base_unit,
+            COALESCE((SELECT SUM(m.quantity_change) FROM stock_movements m WHERE m.product_id = p.id AND m.created_at < ?), 0) as opening_qty,
+            COALESCE((SELECT SUM(m.quantity_change) FROM stock_movements m WHERE m.product_id = p.id AND m.created_at >= ? AND m.created_at < ? AND m.quantity_change > 0), 0) as in_qty,
+            COALESCE((SELECT SUM(ABS(m.quantity_change)) FROM stock_movements m WHERE m.product_id = p.id AND m.created_at >= ? AND m.created_at < ? AND m.quantity_change < 0), 0) as out_qty
+     FROM products p
+     ${whereClause}
+     ORDER BY p.name COLLATE NOCASE ASC
+     LIMIT 500`
+  )
+    .bind(startIso, startIso, endIso, startIso, endIso, ...params)
+    .all<{
+      id: string;
+      sku: string;
+      name: string;
+      base_unit: string;
+      opening_qty: number;
+      in_qty: number;
+      out_qty: number;
+    }>();
+
+  let sumOpen = 0;
+  let sumIn = 0;
+  let sumOut = 0;
+  let sumClose = 0;
+  const rows = results.map((r) => {
+    const close = Number((r.opening_qty + r.in_qty - r.out_qty).toFixed(4));
+    sumOpen += r.opening_qty;
+    sumIn += r.in_qty;
+    sumOut += r.out_qty;
+    sumClose += close;
+    return { ...r, closing_qty: close };
+  });
+
+  return c.json({
+    from,
+    to,
+    kpis: {
+      opening_qty: Math.round(sumOpen),
+      in_qty: Math.round(sumIn),
+      out_qty: Math.round(sumOut),
+      closing_qty: Math.round(sumClose),
+    },
+    total: rows.length,
+    items: rows.slice(offset, offset + limit),
+    page,
+    limit,
+  });
+});
+
+inventoryRoutes.get('/stocktakes', async (c) => {
+  const q = (c.req.query('q') ?? '').trim();
+  const status = (c.req.query('status') ?? '').trim();
+  const where: string[] = [];
+  const params: (string | number)[] = [];
+  if (q) {
+    where.push('st.code LIKE ?');
+    params.push(`%${q}%`);
+  }
+  if (status === 'draft' || status === 'completed') {
+    where.push('st.status = ?');
+    params.push(status);
+  }
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { results } = await c.env.DB.prepare(
+    `SELECT st.*, u1.full_name as created_by_name, u2.full_name as balanced_by_name
+     FROM stocktake_sessions st
+     LEFT JOIN users u1 ON u1.id = st.created_by
+     LEFT JOIN users u2 ON u2.id = st.balanced_by
+     ${whereClause}
+     ORDER BY st.created_at DESC
+     LIMIT 100`
+  )
+    .bind(...params)
+    .all<StocktakeSession>();
+  return c.json({ sessions: results });
+});
+
+inventoryRoutes.get('/stocktakes/:id', async (c) => {
+  const id = c.req.param('id');
+  const session = await c.env.DB.prepare(
+    `SELECT st.*, u1.full_name as created_by_name, u2.full_name as balanced_by_name
+     FROM stocktake_sessions st
+     LEFT JOIN users u1 ON u1.id = st.created_by
+     LEFT JOIN users u2 ON u2.id = st.balanced_by
+     WHERE st.id = ?`
+  )
+    .bind(id)
+    .first<StocktakeSession>();
+  if (!session) return c.json({ error: 'Không tìm thấy phiếu kiểm kê.' }, 404);
+  const { results: items } = await c.env.DB.prepare(
+    `SELECT si.*, p.sku as product_sku, p.name as product_name, p.base_unit
+     FROM stocktake_items si
+     LEFT JOIN products p ON p.id = si.product_id
+     WHERE si.session_id = ?`
+  )
+    .bind(id)
+    .all<StocktakeItem>();
+  return c.json({ session: { ...session, items } satisfies StocktakeDetail });
+});
+
+inventoryRoutes.post('/stocktakes', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z
+    .object({
+      notes: z.string().trim().max(400).optional().default(''),
+      balance_now: z.boolean().optional().default(true),
+      items: z
+        .array(
+          z.object({
+            product_id: z.string().min(1),
+            actual_qty: z.coerce.number().min(0),
+            notes: z.string().trim().max(200).optional().default(''),
+          })
+        )
+        .min(1, 'Vui lòng chọn ít nhất 1 sản phẩm để kiểm kê'),
+    })
+    .safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message ?? 'Dữ liệu không hợp lệ.' }, 400);
+  }
+
+  const now = new Date().toISOString();
+  const sessionId = crypto.randomUUID();
+  const prefix = `PKK${compactDateKey()}-`;
+  const maxRow = await c.env.DB.prepare(
+    `SELECT MAX(CAST(SUBSTR(code, LENGTH(?) + 1) AS INTEGER)) as max_num FROM stocktake_sessions WHERE code LIKE ?`
+  )
+    .bind(prefix, `${prefix}%`)
+    .first<{ max_num: number | null }>();
+  const code = `${prefix}${String((maxRow?.max_num ?? 0) + 1).padStart(4, '0')}`;
+
+  const stmts: D1PreparedStatement[] = [];
+  let totalDiff = 0;
+
+  const prepared: { productId: string; sysQty: number; actQty: number; diff: number; notes: string; cost: number }[] = [];
+  for (const item of parsed.data.items) {
+    const prod = await c.env.DB.prepare(
+      'SELECT id, stock_qty, cost_price FROM products WHERE id = ?'
+    )
+      .bind(item.product_id)
+      .first<{ id: string; stock_qty: number; cost_price: number }>();
+    if (!prod) continue;
+    const diff = Number((item.actual_qty - prod.stock_qty).toFixed(4));
+    totalDiff += diff;
+    prepared.push({
+      productId: prod.id,
+      sysQty: prod.stock_qty,
+      actQty: item.actual_qty,
+      diff,
+      notes: item.notes,
+      cost: prod.cost_price,
+    });
+  }
+
+  const status = parsed.data.balance_now ? 'completed' : 'draft';
+  stmts.push(
+    c.env.DB.prepare(
+      `INSERT INTO stocktake_sessions (
+        id, code, status, total_items, total_diff, notes, created_by, balanced_by, created_at, balanced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      sessionId,
+      code,
+      status,
+      prepared.length,
+      totalDiff,
+      parsed.data.notes,
+      user.id,
+      status === 'completed' ? user.id : null,
+      now,
+      status === 'completed' ? now : null
+    )
+  );
+
+  for (const p of prepared) {
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO stocktake_items (id, session_id, product_id, system_qty, actual_qty, diff_qty, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), sessionId, p.productId, p.sysQty, p.actQty, p.diff, p.notes)
+    );
+
+    if (status === 'completed' && p.diff !== 0) {
+      if (p.diff > 0) {
+        const batchId = crypto.randomUUID();
+        stmts.push(
+          c.env.DB.prepare(
+            `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+          ).bind(batchId, p.productId, `KK-${compactDateKey()}`, p.diff, p.cost, now, now),
+          c.env.DB.prepare(
+            `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+             VALUES (?, ?, ?, 'adjust', ?, ?, ?, ?, ?, ?)`
+          ).bind(crypto.randomUUID(), p.productId, batchId, p.diff, p.cost, code, `Kiểm kê thừa (+${p.diff})`, user.id, now)
+        );
+      } else {
+        const { results: batches } = await c.env.DB.prepare(
+          `SELECT id, quantity FROM inventory_batches WHERE product_id = ? AND quantity > 0
+           ORDER BY CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END, expiry_date ASC`
+        )
+          .bind(p.productId)
+          .all<{ id: string; quantity: number }>();
+        let rem = Math.abs(p.diff);
+        for (const b of batches) {
+          if (rem <= 0) break;
+          const take = Math.min(b.quantity, rem);
+          stmts.push(
+            c.env.DB.prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?').bind(take, b.id),
+            c.env.DB.prepare(
+              `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+               VALUES (?, ?, ?, 'adjust', ?, ?, ?, ?, ?, ?)`
+            ).bind(crypto.randomUUID(), p.productId, b.id, -take, p.cost, code, `Kiểm kê thiếu (-${take})`, user.id, now)
+          );
+          rem = Number((rem - take).toFixed(4));
+        }
+      }
+    }
+  }
+
+  await c.env.DB.batch(stmts);
+  await logAudit(c.env.DB, user, 'Tồn kho', 'Kiểm kê', `Lập phiếu kiểm kê ${code} (${prepared.length} mặt hàng)`);
+
+  return c.json({ id: sessionId, code, message: `Đã lưu phiếu kiểm kê ${code}.` }, 201);
 });
 
 inventoryRoutes.get('/purchase-orders/:id', async (c) => {

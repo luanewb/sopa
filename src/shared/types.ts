@@ -32,7 +32,39 @@ export interface StoreSettings {
   points_redeem_value: number;
   einvoice_provider: string;
   einvoice_config_json?: string;
+  store_code?: string;
+  representative?: string;
+  website?: string;
+  industry?: string;
+  sales_config_json?: string;
+  print_templates_json?: string;
   updated_at: string;
+}
+
+export interface SalesConfig {
+  allow_return: boolean;
+  return_days: number;
+  slow_moving_days: number;
+  allow_edit_price: boolean;
+  allow_debt: boolean;
+  debt_payment_order: 'newest' | 'oldest';
+  cost_method: 'weighted_avg' | 'last_cost';
+  allow_decimal_qty: boolean;
+  use_customer_pricing: boolean;
+  offline_pos: boolean;
+  apply_promotions: boolean;
+  show_total_stock: boolean;
+  print_recipe_components: boolean;
+  eod_report_scope: 'off' | 'by_staff' | 'hide';
+  issue_einvoice_on_pos?: boolean;
+  default_vat_rate?: number;
+  einvoice_symbols?: {
+    id: string;
+    tax_code: string;
+    template_name: string;
+    symbol: string;
+    store_name: string;
+  }[];
 }
 
 export interface AuthStatusResponse {
@@ -114,6 +146,11 @@ export interface Product {
   cost_price?: number;
   vat_rate: number;
   min_stock: number;
+  max_stock?: number;
+  allow_negative_stock?: number;
+  show_on_pos?: number;
+  image_url?: string;
+  last_sold_at?: string | null;
   track_batch: number;
   is_active: number;
   notes: string;
@@ -141,8 +178,39 @@ export interface Customer {
   debt: number;
   total_spent: number;
   notes: string;
+  group_id?: string | null;
+  group_name?: string | null;
+  email?: string;
+  gender?: string;
+  dob?: string;
+  id_card?: string;
+  last_order_at?: string | null;
+  total_returned?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface CustomerGroup {
+  id: string;
+  name: string;
+  description: string;
+  member_count?: number;
+  created_at: string;
+}
+
+export interface CustomerDetailResponse {
+  customer: Customer;
+  purchased_products: {
+    product_id: string;
+    product_sku: string;
+    product_name: string;
+    total_qty: number;
+    total_amount: number;
+    last_purchased_at: string;
+  }[];
+  orders: Order[];
+  payments: CashbookTransaction[];
+  total_items_bought: number;
 }
 
 export interface Supplier {
@@ -175,6 +243,24 @@ export interface DashboardSummary {
   total_suppliers: number;
   today_sales: number;
   today_orders: number;
+  today_items_sold?: number;
+  today_returns?: number;
+  today_online_orders?: number;
+  today_online_confirmed?: number;
+  today_online_shipping?: number;
+  period?: 'this_week' | 'last_week' | 'this_month' | 'last_month';
+  period_sales?: number;
+  period_gross_profit?: number;
+  period_orders?: number;
+  period_avg_order?: number;
+  period_returns?: number;
+  slow_moving_count?: number;
+  out_of_stock_count?: number;
+  over_stock_count?: number;
+  no_sell_price_count?: number;
+  no_cost_price_count?: number;
+  uncategorized_count?: number;
+  weekly_comparison?: { day_label: string; this_week: number; last_week: number }[];
   month_sales: number;
   month_net_profit?: number;
   last_7_days: { date: string; label: string; sales: number; orders: number }[];
@@ -231,6 +317,8 @@ export interface Order {
   debt_amount: number;
   points_earned: number;
   status: 'completed' | 'cancelled' | 'refunded';
+  order_channel?: 'pos' | 'online' | 'supplier_return';
+  workflow_status?: 'draft' | 'ordered' | 'confirmed' | 'shipping' | 'completed' | 'cancelled';
   einvoice_status: string;
   einvoice_number: string;
   einvoice_cqt_code: string;
@@ -342,30 +430,156 @@ export interface StockMovement {
 export interface Promotion {
   id: string;
   name: string;
+  code?: string;
+  apply_scope?: 'product' | 'order';
   promo_type: 'percent' | 'fixed';
   value: number;
   min_order_amount: number;
   category_id: string | null;
   category_name?: string | null;
+  max_uses?: number;
+  used_count?: number;
+  require_code?: number;
+  rules_json?: string;
+  notes?: string;
   start_date: string;
   end_date: string;
   is_active: number;
   created_at: string;
 }
 
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  event_date: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface StocktakeSession {
+  id: string;
+  code: string;
+  status: 'draft' | 'completed';
+  total_items: number;
+  total_diff: number;
+  notes: string;
+  created_by: string | null;
+  created_by_name?: string | null;
+  balanced_by: string | null;
+  balanced_by_name?: string | null;
+  created_at: string;
+  balanced_at: string | null;
+}
+
+export interface StocktakeItem {
+  id: string;
+  session_id: string;
+  product_id: string;
+  product_sku?: string;
+  product_name?: string;
+  base_unit?: string;
+  system_qty: number;
+  actual_qty: number;
+  diff_qty: number;
+  notes: string;
+}
+
+export interface StocktakeDetail extends StocktakeSession {
+  items: StocktakeItem[];
+}
+
+export interface AuditLog {
+  id: string;
+  user_id: string | null;
+  user_name: string;
+  action: string;
+  module: string;
+  description: string;
+  created_at: string;
+}
+
 export const CASHBOOK_CATEGORIES: Record<string, string> = {
-  ban_hang: 'Bán hàng POS',
+  ban_hang: 'Thu bán hàng',
   thu_no_kh: 'Thu nợ khách hàng',
+  tra_hang_ncc: 'Thu trả hàng NCC',
+  gop_von: 'Góp vốn',
   thu_khac: 'Thu khác',
-  nhap_hang: 'Nhập hàng NCC',
+  nhap_hang: 'Mua hàng',
   tra_no_ncc: 'Trả nợ NCC',
-  tra_hang: 'Hoàn tiền trả hàng',
+  tra_hang: 'Khách trả hàng',
+  chi_phi: 'Chi phí',
+  rut_von: 'Rút vốn',
   dien_nuoc: 'Điện, nước, internet',
   mat_bang: 'Thuê mặt bằng',
   luong: 'Lương nhân viên',
   phi_giao_dich: 'Phí thẻ / giao hàng',
-  chi_khac: 'Chi vận hành khác',
+  chi_khac: 'Chi khác',
 };
+
+export interface CashbookOverview {
+  from: string;
+  to: string;
+  opening_balance: number;
+  total_income: number;
+  total_expense: number;
+  closing_balance: number;
+  by_method: {
+    cash: { opening: number; income: number; expense: number; closing: number };
+    account: { opening: number; income: number; expense: number; closing: number };
+  };
+  receivables: number;
+  payables: number;
+  income_by_category: { category: string; label: string; amount: number }[];
+  expense_by_category: { category: string; label: string; amount: number }[];
+}
+
+export interface RevenueReport {
+  view: 'time' | 'staff' | 'store' | 'product';
+  from: string;
+  to: string;
+  kpis: {
+    total_sales: number;
+    order_count: number;
+    total_returns: number;
+    return_count: number;
+    items_sold: number;
+    items_returned: number;
+    cash_collected: number;
+    transfer_collected: number;
+    card_collected: number;
+  };
+  rows: Record<string, string | number | null>[];
+  chart: { label: string; sales: number; returns: number }[];
+}
+
+export interface ProfitPnlRow {
+  code: number;
+  label: string;
+  previous: number;
+  current: number;
+  change_pct: number | null;
+  is_percent?: boolean;
+  is_bold?: boolean;
+  tooltip?: string;
+}
+
+export interface ProfitReport {
+  view: 'time' | 'product' | 'store' | 'pnl';
+  from: string;
+  to: string;
+  prev_from?: string;
+  prev_to?: string;
+  kpis: {
+    revenue: number;
+    gross_profit: number;
+    returns: number;
+    cogs: number;
+    discounts: number;
+  };
+  rows: Record<string, string | number | null>[];
+  pnl_rows?: ProfitPnlRow[];
+  chart: { label: string; revenue: number; profit: number; cogs: number }[];
+}
 
 export interface CashbookTransaction {
   id: string;

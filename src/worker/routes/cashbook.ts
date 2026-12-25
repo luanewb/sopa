@@ -1,6 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import type { CashbookSummary, CashbookTransaction } from '../../shared/types';
+import {
+  CASHBOOK_CATEGORIES,
+  type CashbookOverview,
+  type CashbookSummary,
+  type CashbookTransaction,
+} from '../../shared/types';
+import { logAudit } from '../lib/audit';
 import { compactDateKey, getVietnamDateKey } from '../lib/dates';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
@@ -20,13 +26,105 @@ async function generateTxCode(db: D1Database, prefix: 'PT' | 'PC', txDate: strin
   return `${basePrefix}${String((row?.max_num ?? 0) + 1).padStart(4, '0')}`;
 }
 
+cashbookRoutes.get('/overview', async (c) => {
+  const today = getVietnamDateKey();
+  const from = (c.req.query('from') ?? `${today.slice(0, 7)}-01`).slice(0, 10);
+  const to = (c.req.query('to') ?? today).slice(0, 10);
+
+  const [openingRow, periodRows, catRows, recRow, payRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN (CASE WHEN tx_type = 'income' THEN amount ELSE -amount END) ELSE 0 END), 0) as cash_open,
+         COALESCE(SUM(CASE WHEN payment_method != 'cash' THEN (CASE WHEN tx_type = 'income' THEN amount ELSE -amount END) ELSE 0 END), 0) as acc_open
+       FROM cashbook_transactions
+       WHERE tx_date < ?`
+    )
+      .bind(from)
+      .first<{ cash_open: number; acc_open: number }>(),
+    c.env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN payment_method = 'cash' AND tx_type = 'income' THEN amount ELSE 0 END), 0) as cash_in,
+         COALESCE(SUM(CASE WHEN payment_method = 'cash' AND tx_type = 'expense' THEN amount ELSE 0 END), 0) as cash_out,
+         COALESCE(SUM(CASE WHEN payment_method != 'cash' AND tx_type = 'income' THEN amount ELSE 0 END), 0) as acc_in,
+         COALESCE(SUM(CASE WHEN payment_method != 'cash' AND tx_type = 'expense' THEN amount ELSE 0 END), 0) as acc_out
+       FROM cashbook_transactions
+       WHERE tx_date >= ? AND tx_date <= ?`
+    )
+      .bind(from, to)
+      .first<{ cash_in: number; cash_out: number; acc_in: number; acc_out: number }>(),
+    c.env.DB.prepare(
+      `SELECT tx_type, category, COALESCE(SUM(amount), 0) as amount
+       FROM cashbook_transactions
+       WHERE tx_date >= ? AND tx_date <= ?
+       GROUP BY tx_type, category
+       ORDER BY amount DESC`
+    )
+      .bind(from, to)
+      .all<{ tx_type: 'income' | 'expense'; category: string; amount: number }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(debt), 0) as c FROM customers WHERE debt > 0').first<{
+      c: number;
+    }>(),
+    c.env.DB.prepare('SELECT COALESCE(SUM(debt), 0) as c FROM suppliers WHERE debt > 0').first<{
+      c: number;
+    }>(),
+  ]);
+
+  const cashOpen = Math.round(openingRow?.cash_open ?? 0);
+  const accOpen = Math.round(openingRow?.acc_open ?? 0);
+  const cashIn = Math.round(periodRows?.cash_in ?? 0);
+  const cashOut = Math.round(periodRows?.cash_out ?? 0);
+  const accIn = Math.round(periodRows?.acc_in ?? 0);
+  const accOut = Math.round(periodRows?.acc_out ?? 0);
+
+  const opening = cashOpen + accOpen;
+  const totalIn = cashIn + accIn;
+  const totalOut = cashOut + accOut;
+
+  const incomeByCategory = catRows.results
+    .filter((r) => r.tx_type === 'income')
+    .map((r) => ({
+      category: r.category,
+      label: CASHBOOK_CATEGORIES[r.category] ?? r.category,
+      amount: Math.round(r.amount),
+    }));
+  const expenseByCategory = catRows.results
+    .filter((r) => r.tx_type === 'expense')
+    .map((r) => ({
+      category: r.category,
+      label: CASHBOOK_CATEGORIES[r.category] ?? r.category,
+      amount: Math.round(r.amount),
+    }));
+
+  const overview: CashbookOverview = {
+    from,
+    to,
+    opening_balance: opening,
+    total_income: totalIn,
+    total_expense: totalOut,
+    closing_balance: opening + totalIn - totalOut,
+    by_method: {
+      cash: { opening: cashOpen, income: cashIn, expense: cashOut, closing: cashOpen + cashIn - cashOut },
+      account: { opening: accOpen, income: accIn, expense: accOut, closing: accOpen + accIn - accOut },
+    },
+    receivables: Math.round(recRow?.c ?? 0),
+    payables: Math.round(payRow?.c ?? 0),
+    income_by_category: incomeByCategory,
+    expense_by_category: expenseByCategory,
+  };
+
+  return c.json(overview);
+});
+
 cashbookRoutes.get('/', async (c) => {
   const from = (c.req.query('from') ?? '').trim();
   const to = (c.req.query('to') ?? '').trim();
   const type = (c.req.query('type') ?? 'all').trim();
   const method = (c.req.query('method') ?? 'all').trim();
   const category = (c.req.query('category') ?? '').trim();
-  const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 200) || 200));
+  const q = (c.req.query('q') ?? '').trim();
+  const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
+  const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
+  const offset = (page - 1) * limit;
 
   const where: string[] = [];
   const params: (string | number)[] = [];
@@ -51,6 +149,11 @@ cashbookRoutes.get('/', async (c) => {
     where.push('ct.category = ?');
     params.push(category);
   }
+  if (q) {
+    const like = `%${q}%`;
+    where.push('(ct.tx_code LIKE ? OR ct.reference_id LIKE ? OR ct.description LIKE ?)');
+    params.push(like, like, like);
+  }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
@@ -61,19 +164,28 @@ cashbookRoutes.get('/', async (c) => {
        LEFT JOIN users u ON u.id = ct.user_id
        ${whereClause}
        ORDER BY ct.tx_date DESC, ct.created_at DESC
-       LIMIT ?`
+       LIMIT ? OFFSET ?`
     )
-      .bind(...params, limit)
+      .bind(...params, limit, offset)
       .all<CashbookTransaction>(),
     c.env.DB.prepare(
       `SELECT
+         COUNT(*) as total_count,
+         SUM(CASE WHEN ct.tx_type = 'income' THEN 1 ELSE 0 END) as income_count,
+         SUM(CASE WHEN ct.tx_type = 'expense' THEN 1 ELSE 0 END) as expense_count,
          COALESCE(SUM(CASE WHEN ct.tx_type = 'income' THEN ct.amount ELSE 0 END), 0) as total_income,
          COALESCE(SUM(CASE WHEN ct.tx_type = 'expense' THEN ct.amount ELSE 0 END), 0) as total_expense
        FROM cashbook_transactions ct
        ${whereClause}`
     )
       .bind(...params)
-      .first<{ total_income: number; total_expense: number }>(),
+      .first<{
+        total_count: number;
+        income_count: number | null;
+        expense_count: number | null;
+        total_income: number;
+        total_expense: number;
+      }>(),
     c.env.DB.prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN (CASE WHEN tx_type = 'income' THEN amount ELSE -amount END) ELSE 0 END), 0) as cash_balance,
@@ -94,7 +206,15 @@ cashbookRoutes.get('/', async (c) => {
     card_balance: balanceRes?.card_balance ?? 0,
   };
 
-  return c.json({ transactions: listRes.results, summary });
+  return c.json({
+    transactions: listRes.results,
+    summary,
+    total: periodRes?.total_count ?? 0,
+    income_count: periodRes?.income_count ?? 0,
+    expense_count: periodRes?.expense_count ?? 0,
+    page,
+    limit,
+  });
 });
 
 cashbookRoutes.post('/', async (c) => {
@@ -128,6 +248,14 @@ cashbookRoutes.post('/', async (c) => {
     .bind(id, txCode, d.tx_type, d.category, d.amount, d.payment_method, d.description, user.id, txDate, now)
     .run();
 
+  await logAudit(
+    c.env.DB,
+    user,
+    'Thu chi',
+    d.tx_type === 'income' ? 'Phiếu thu' : 'Phiếu chi',
+    `Lập ${txCode}: ${d.amount.toLocaleString('vi-VN')}đ (${d.description})`
+  );
+
   return c.json(
     {
       id,
@@ -139,6 +267,7 @@ cashbookRoutes.post('/', async (c) => {
 });
 
 cashbookRoutes.delete('/:id', async (c) => {
+  const user = c.get('user');
   const id = c.req.param('id');
   const existing = await c.env.DB.prepare(
     'SELECT id, reference_id, tx_code FROM cashbook_transactions WHERE id = ?'
@@ -157,6 +286,7 @@ cashbookRoutes.delete('/:id', async (c) => {
   }
 
   await c.env.DB.prepare('DELETE FROM cashbook_transactions WHERE id = ?').bind(id).run();
+  await logAudit(c.env.DB, user, 'Thu chi', 'Xóa', `Xóa phiếu ${existing.tx_code}`);
   return c.json({ ok: true, message: `Đã xóa phiếu ${existing.tx_code}.` });
 });
 

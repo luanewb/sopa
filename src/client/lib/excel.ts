@@ -583,3 +583,14 @@ export function exportTt88Workbook(tt88: Tt88Report, storeName: string) {
 
   XLSX.writeFile(wb, `so-sach-tt88-${tt88.from}_${tt88.to}.xlsx`);
 }
+
+export function exportRowsToExcel(
+  rows: Record<string, string | number | boolean | null | undefined>[],
+  filename: string,
+  sheetName = 'Sheet1'
+) {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ 'Thông báo': 'Không có dữ liệu' }]);
+  XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+  XLSX.writeFile(wb, filename);
+}
