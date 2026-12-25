@@ -17,15 +17,19 @@ Giải pháp quản lý siêu thị mini mã nguồn mở, không phí thuê bao
 
 ---
 
-## 1. Chạy thử trên máy tính (Local)
+## 1. Chạy trên máy tính (Local) — Khuyên dùng (1-click)
 
+- **Cách nhanh nhất (Windows):** Click đúp file **`CAI-DAT-LOCAL.bat`** ở thư mục gốc. Script sẽ tự cài thư viện (nếu thiếu), cập nhật database local, build bản chạy tối ưu, tạo shortcut Desktop, đăng ký **tự khởi động ngầm cùng Windows** và mở `http://localhost:5180`.
+- **Hướng dẫn đầy đủ truy cập từ điện thoại Wi-Fi & Online từ xa (Cloudflare Tunnel / Tailscale / Sao lưu):** xem [HUONG-DAN-LOCAL-VA-ONLINE.md](HUONG-DAN-LOCAL-VA-ONLINE.md).
+
+**Hoặc chạy chế độ phát triển (dev):**
 ```bash
 npm install
 npm run db:migrate:local
 npm run dev
 ```
 
-Mở trình duyệt vào địa chỉ hiển thị trên terminal (thường là `http://localhost:5173`). Lần đầu chạy sẽ hiện màn hình **Khởi tạo cửa hàng & tài khoản Chủ cửa hàng**.
+Mở trình duyệt vào `http://localhost:5180`. Lần đầu chạy sẽ hiện màn hình **Khởi tạo cửa hàng & tài khoản Chủ cửa hàng**.
 
 ---
 

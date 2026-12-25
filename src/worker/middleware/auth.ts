@@ -14,6 +14,14 @@ export type AppEnv = {
   };
 };
 
+function isHttpsRequest(c: Context<AppEnv>): boolean {
+  const forwarded = c.req.header('x-forwarded-proto');
+  if (forwarded) {
+    return forwarded.split(',')[0].trim().toLowerCase() === 'https';
+  }
+  return new URL(c.req.url).protocol === 'https:';
+}
+
 export async function createSession(
   c: Context<AppEnv>,
   userId: string
@@ -29,7 +37,7 @@ export async function createSession(
     .bind(tokenHash, userId, expiresAt, now.toISOString())
     .run();
 
-  const isHttps = new URL(c.req.url).protocol === 'https:';
+  const isHttps = isHttpsRequest(c);
   setCookie(c, SESSION_COOKIE_NAME, rawToken, {
     httpOnly: true,
     sameSite: 'Lax',
@@ -47,7 +55,7 @@ export async function destroySession(c: Context<AppEnv>): Promise<void> {
     const tokenHash = await sha256Hex(rawToken);
     await c.env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
   }
-  const isHttps = new URL(c.req.url).protocol === 'https:';
+  const isHttps = isHttpsRequest(c);
   deleteCookie(c, SESSION_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'Lax',
