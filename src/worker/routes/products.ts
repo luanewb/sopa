@@ -213,6 +213,17 @@ productsRoutes.get('/', requireAuth, async (c) => {
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const orderByClause = q
+    ? `ORDER BY
+        CASE
+          WHEN p.sku = ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode = ?) THEN 0
+          WHEN p.sku LIKE ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?) THEN 1
+          WHEN p.sku LIKE ? OR EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.barcode LIKE ?) THEN 2
+          ELSE 3
+        END ASC,
+        p.name COLLATE NOCASE ASC`
+    : 'ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC';
+  const orderParams = q ? [q, q, `%${q}`, `%${q}`, `%${q}%`, `%${q}%`] : [];
 
   const countRow = await c.env.DB.prepare(
     `SELECT COUNT(*) as total FROM products p ${whereClause}`
@@ -228,10 +239,10 @@ productsRoutes.get('/', requireAuth, async (c) => {
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id
      ${whereClause}
-     ORDER BY p.updated_at DESC, p.name COLLATE NOCASE ASC
+     ${orderByClause}
      LIMIT ? OFFSET ?`
   )
-    .bind(...params, limit, offset)
+    .bind(...params, ...orderParams, limit, offset)
     .all<Omit<ProductWithUnits, 'units'>>();
 
   const products = await attachUnits(c.env.DB, results, user.role);
@@ -273,6 +284,40 @@ productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
       )
         .bind(bySku.id)
         .first<ProductUnit>();
+    }
+  }
+
+  if (!matchedUnit && code.length >= 4) {
+    const suffixLike = `%${code}`;
+    const { results: suffixUnits } = await c.env.DB.prepare(
+      `SELECT pu.id, pu.product_id, pu.unit_name, pu.conversion_rate, pu.barcode, pu.sell_price, pu.is_base
+       FROM product_units pu
+       INNER JOIN products p ON p.id = pu.product_id
+       WHERE pu.barcode LIKE ? AND p.is_active = 1
+       LIMIT 2`
+    )
+      .bind(suffixLike)
+      .all<ProductUnit>();
+
+    if (suffixUnits.length === 1) {
+      matchedUnit = suffixUnits[0];
+    } else if (suffixUnits.length === 0) {
+      const { results: suffixSkus } = await c.env.DB.prepare(
+        `SELECT id FROM products WHERE sku LIKE ? AND is_active = 1 LIMIT 2`
+      )
+        .bind(suffixLike)
+        .all<{ id: string }>();
+      if (suffixSkus.length === 1) {
+        matchedUnit = await c.env.DB.prepare(
+          `SELECT id, product_id, unit_name, conversion_rate, barcode, sell_price, is_base
+           FROM product_units
+           WHERE product_id = ?
+           ORDER BY is_base DESC, conversion_rate ASC
+           LIMIT 1`
+        )
+          .bind(suffixSkus[0].id)
+          .first<ProductUnit>();
+      }
     }
   }
 

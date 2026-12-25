@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Clock,
@@ -10,11 +10,14 @@ import {
   PackagePlus,
   Eye,
   X,
+  ScanBarcode,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   VAT_RATES,
   type BatchAlertItem,
   type BatchAlertSummary,
+  type ProductUnit,
   type ProductWithUnits,
   type PurchaseOrder,
   type PurchaseOrderDetail,
@@ -22,6 +25,30 @@ import {
   type Supplier,
 } from '../../shared/types';
 import { ApiError, apiFetch, formatDateTime, formatVnd } from '../lib/api';
+import ProductSearchInput from '../components/ProductSearchInput';
+
+function playScanBeep() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 1200;
+    gain.gain.value = 0.05;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    setTimeout(() => {
+      osc.stop();
+      void ctx.close();
+    }, 60);
+  } catch {
+    // ignore audio block
+  }
+}
 
 type TabKey = 'batches' | 'purchases' | 'stocktake' | 'movements';
 
@@ -73,12 +100,19 @@ export default function InventoryPage() {
   const [disposeReason, setDisposeReason] = useState('Hết hạn sử dụng');
 
   // Tab 2: Purchase orders
+  const poSearchRef = useRef<HTMLInputElement>(null);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [showPoModal, setShowPoModal] = useState(false);
   const [poDetail, setPoDetail] = useState<PurchaseOrderDetail | null>(null);
   const [poSupplierId, setPoSupplierId] = useState('');
   const [poLines, setPoLines] = useState<PoDraftLine[]>([]);
-  const [poPickProdId, setPoPickProdId] = useState('');
+  const [poLastAdded, setPoLastAdded] = useState<{
+    barcode: string;
+    name: string;
+    unitName: string;
+    quantity: number;
+  } | null>(null);
+  const [poScanError, setPoScanError] = useState('');
   const [poDiscount, setPoDiscount] = useState(0);
   const [poPaid, setPoPaid] = useState(0);
   const [poPayMethod, setPoPayMethod] = useState<'cash' | 'transfer'>('transfer');
@@ -86,7 +120,6 @@ export default function InventoryPage() {
   const [poSaving, setPoSaving] = useState(false);
 
   // Tab 3: Stocktake
-  const [stQuery, setStQuery] = useState('');
   const [stRows, setStRows] = useState<StocktakeRow[]>([]);
   const [stNotes, setStNotes] = useState('');
   const [stSaving, setStSaving] = useState(false);
@@ -103,7 +136,6 @@ export default function InventoryPage() {
       ]);
       setProducts(pRes.products);
       setSuppliers(sRes.suppliers);
-      if (pRes.products[0]) setPoPickProdId((prev) => prev || pRes.products[0].id);
     } catch {
       // ignore
     }
@@ -184,25 +216,53 @@ export default function InventoryPage() {
   }
 
   // PO calculations
-  function addPoLine(prodId: string) {
-    const p = products.find((x) => x.id === prodId);
-    if (!p) return;
-    const base = p.units.find((u) => u.is_base === 1) ?? p.units[0];
-    if (!base) return;
+  function addPoLine(product: ProductWithUnits, unit?: ProductUnit, matchedBarcode?: string | null) {
+    const targetUnit =
+      unit ?? product.units.find((u) => u.is_base === 1) ?? product.units[0];
+    if (!targetUnit) return;
+    const displayCode = matchedBarcode || targetUnit.barcode || product.sku;
+    setPoScanError('');
+    playScanBeep();
+
+    const existing = poLines.find(
+      (l) => l.product.id === product.id && l.unit_id === targetUnit.id
+    );
+    if (existing) {
+      const nextQty = Number((existing.quantity + 1).toFixed(2));
+      setPoLines((prev) =>
+        prev.map((l) =>
+          l.key === existing.key ? { ...l, quantity: nextQty } : l
+        )
+      );
+      setPoLastAdded({
+        barcode: displayCode,
+        name: product.name,
+        unitName: targetUnit.unit_name,
+        quantity: nextQty,
+      });
+      return;
+    }
+
     setPoLines((prev) => [
       ...prev,
       {
         key: crypto.randomUUID(),
-        product: p,
-        unit_id: base.id,
-        conversion_rate: base.conversion_rate,
+        product,
+        unit_id: targetUnit.id,
+        conversion_rate: targetUnit.conversion_rate,
         quantity: 1,
-        unit_cost: Math.round((p.cost_price ?? 0) * base.conversion_rate),
-        vat_rate: p.vat_rate > 0 ? p.vat_rate : 0,
+        unit_cost: Math.round((product.cost_price ?? 0) * targetUnit.conversion_rate),
+        vat_rate: product.vat_rate > 0 ? product.vat_rate : 0,
         batch_code: '',
         expiry_date: '',
       },
     ]);
+    setPoLastAdded({
+      barcode: displayCode,
+      name: product.name,
+      unitName: targetUnit.unit_name,
+      quantity: 1,
+    });
   }
 
   const poSubtotal = poLines.reduce((s, l) => s + Math.round(l.unit_cost * l.quantity), 0);
@@ -243,6 +303,8 @@ export default function InventoryPage() {
       });
       setShowPoModal(false);
       setPoLines([]);
+      setPoLastAdded(null);
+      setPoScanError('');
       setPoDiscount(0);
       setPoPaid(0);
       setPoNotes('');
@@ -269,25 +331,12 @@ export default function InventoryPage() {
   }
 
   // Stocktake add by search/barcode
-  function addStocktakeProduct() {
-    const q = stQuery.trim().toLowerCase();
-    if (!q) return;
-    const found = products.find(
-      (p) =>
-        p.sku.toLowerCase() === q ||
-        p.units.some((u) => (u.barcode ?? '').toLowerCase() === q) ||
-        p.name.toLowerCase().includes(q)
-    );
-    if (!found) {
-      setError(`Không tìm thấy sản phẩm "${stQuery}".`);
-      return;
-    }
+  function addStocktakeProduct(found: ProductWithUnits) {
     setError('');
     setStRows((prev) => {
       if (prev.some((r) => r.product.id === found.id)) return prev;
       return [...prev, { product: found, actual_stock: found.total_stock }];
     });
-    setStQuery('');
   }
 
   async function submitStocktake() {
@@ -336,6 +385,8 @@ export default function InventoryPage() {
         <button
           onClick={() => {
             setPoLines([]);
+            setPoLastAdded(null);
+            setPoScanError('');
             setPoDiscount(0);
             setPoPaid(0);
             setPoNotes('');
@@ -603,26 +654,14 @@ export default function InventoryPage() {
       {/* TAB 3: Stocktake */}
       {tab === 'stocktake' && (
         <div className="space-y-4">
-          <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-col sm:flex-row gap-2">
-            <input
-              type="text"
-              value={stQuery}
-              onChange={(e) => setStQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  addStocktakeProduct();
-                }
-              }}
-              placeholder="Quét mã vạch, SKU hoặc nhập tên sản phẩm để kiểm kê rồi nhấn Enter..."
-              className="flex-1 px-3.5 py-2 rounded-lg border border-slate-300 text-sm"
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <ProductSearchInput
+              mode="stocktake"
+              localCatalog={products}
+              placeholder="Quét mã vạch, nhập 6 số cuối, SKU hoặc tên sản phẩm để kiểm kê..."
+              onSelect={(p) => addStocktakeProduct(p)}
+              onNotFound={(q) => setError(`Không tìm thấy sản phẩm "${q}".`)}
             />
-            <button
-              onClick={addStocktakeProduct}
-              className="px-4 py-2 rounded-lg bg-[#0088ff] text-white text-sm font-semibold cursor-pointer"
-            >
-              Thêm kiểm kê
-            </button>
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
@@ -646,11 +685,16 @@ export default function InventoryPage() {
                 ) : (
                   stRows.map((r) => {
                     const diff = Number((r.actual_stock - r.product.total_stock).toFixed(4));
+                    const baseBarcode =
+                      r.product.units.find((u) => u.is_base === 1)?.barcode ||
+                      r.product.units[0]?.barcode;
                     return (
                       <tr key={r.product.id}>
                         <td className="px-4 py-3">
                           <div className="font-semibold text-slate-900">{r.product.name}</div>
-                          <div className="text-xs text-slate-500 font-mono">{r.product.sku}</div>
+                          <div className="text-xs text-slate-500 font-mono">
+                            {baseBarcode ? `${baseBarcode} • ${r.product.sku}` : r.product.sku}
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-right">
                           {r.product.total_stock} {r.product.base_unit}
@@ -808,26 +852,32 @@ export default function InventoryPage() {
             onSubmit={handleSavePo}
             className="bg-white rounded-2xl shadow-xl w-full max-w-5xl max-h-[92vh] flex flex-col"
           >
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h3 className="text-lg font-bold text-slate-900">Tạo phiếu nhập hàng NCC</h3>
               <button
                 type="button"
-                onClick={() => setShowPoModal(false)}
+                onClick={() => {
+                  setShowPoModal(false);
+                  setPoLastAdded(null);
+                  setPoScanError('');
+                }}
                 className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-6 overflow-y-auto flex-1 space-y-4">
-              <div className="grid sm:grid-cols-2 gap-3">
-                <div>
+
+            {/* Non-scrolling top bar so ProductSearchInput dropdown is never clipped */}
+            <div className="px-6 pt-4 pb-3 border-b border-slate-100 bg-slate-50/70 space-y-3 relative z-30 shrink-0">
+              <div className="grid sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-4">
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     Nhà cung cấp
                   </label>
                   <select
                     value={poSupplierId}
                     onChange={(e) => setPoSupplierId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 text-sm bg-white"
                   >
                     <option value="">-- NCC lẻ (không ghi công nợ) --</option>
                     {suppliers.map((s) => (
@@ -837,28 +887,62 @@ export default function InventoryPage() {
                     ))}
                   </select>
                 </div>
-                <div className="flex items-end gap-2">
-                  <select
-                    value={poPickProdId}
-                    onChange={(e) => setPoPickProdId(e.target.value)}
-                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
-                  >
-                    {products.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.sku} — {p.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => addPoLine(poPickProdId)}
-                    className="px-4 py-2 rounded-lg bg-[#0088ff] text-white text-sm font-semibold cursor-pointer shrink-0"
-                  >
-                    + Thêm SP
-                  </button>
+                <div className="sm:col-span-8">
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 mb-1">
+                    <ScanBarcode className="w-3.5 h-3.5 text-[#0088ff]" />
+                    Nhập mã vạch, 6 số cuối mã vạch, tên sản phẩm hoặc quét bằng máy quét
+                  </label>
+                  <ProductSearchInput
+                    mode="purchase"
+                    inputRef={poSearchRef}
+                    localCatalog={products}
+                    autoFocus
+                    placeholder="Quét mã vạch, nhập 6 số cuối hoặc tên hàng hóa để thêm vào phiếu..."
+                    onSelect={(p, u, bc) => addPoLine(p, u, bc)}
+                    onNotFound={(q) => {
+                      setPoLastAdded(null);
+                      setPoScanError(`Không tìm thấy sản phẩm với mã vạch / từ khóa: "${q}"`);
+                    }}
+                  />
                 </div>
               </div>
 
+              {poLastAdded && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="truncate">
+                      Đã thêm:{' '}
+                      <strong className="font-mono text-emerald-950">{poLastAdded.barcode}</strong> —{' '}
+                      <strong>{poLastAdded.name}</strong> ({poLastAdded.unitName}, SL:{' '}
+                      <strong>{poLastAdded.quantity}</strong>)
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPoLastAdded(null)}
+                    className="text-emerald-600 hover:text-emerald-900 shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {poScanError && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                  <span>{poScanError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPoScanError('')}
+                    className="text-red-500 hover:text-red-800 shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="p-6 overflow-y-auto overflow-x-hidden flex-1 space-y-4">
               <div className="border border-slate-200 rounded-xl overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 text-slate-600 uppercase">
@@ -878,7 +962,7 @@ export default function InventoryPage() {
                     {poLines.length === 0 ? (
                       <tr>
                         <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
-                          Chọn sản phẩm ở trên và bấm &ldquo;+ Thêm SP&rdquo;.
+                          Quét mã vạch, nhập 6 số cuối hoặc tìm tên sản phẩm ở ô trên để thêm vào phiếu nhập.
                         </td>
                       </tr>
                     ) : (
@@ -886,10 +970,15 @@ export default function InventoryPage() {
                         const lineSub = Math.round(l.unit_cost * l.quantity);
                         const lineVat =
                           l.vat_rate > 0 ? Math.round((lineSub * l.vat_rate) / 100) : 0;
+                        const selectedUnit = l.product.units.find((u) => u.id === l.unit_id);
+                        const lineBarcode = selectedUnit?.barcode || l.product.sku;
                         return (
                           <tr key={l.key}>
-                            <td className="px-2 py-2 font-medium text-slate-900 min-w-[140px]">
-                              {l.product.name}
+                            <td className="px-2 py-2 min-w-[160px]">
+                              <div className="font-mono text-[11px] font-bold text-slate-700">
+                                {lineBarcode}
+                              </div>
+                              <div className="font-medium text-slate-900">{l.product.name}</div>
                             </td>
                             <td className="px-2 py-2">
                               <select
@@ -1085,10 +1174,14 @@ export default function InventoryPage() {
                 </div>
               </div>
             </div>
-            <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2">
+            <div className="px-6 py-4 border-t border-slate-200 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowPoModal(false)}
+                onClick={() => {
+                  setShowPoModal(false);
+                  setPoLastAdded(null);
+                  setPoScanError('');
+                }}
                 className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
               >
                 Hủy

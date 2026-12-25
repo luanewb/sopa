@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Search,
   Plus,
   X,
   Trash2,
@@ -27,6 +26,7 @@ import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, formatVnd } from '../lib/api';
 import ReceiptPrintModal from '../components/ReceiptPrintModal';
 import ShiftModal from '../components/ShiftModal';
+import ProductSearchInput from '../components/ProductSearchInput';
 
 interface CartItem {
   key: string;
@@ -105,8 +105,6 @@ export default function PosPage() {
 
   const [catalog, setCatalog] = useState<ProductWithUnits[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showDropdown, setShowDropdown] = useState(false);
 
   const [customerQuery, setCustomerQuery] = useState('');
   const [customerResults, setCustomerResults] = useState<Customer[]>([]);
@@ -278,62 +276,6 @@ export default function PosPage() {
       };
     });
   }
-
-  async function handleSearchSubmit() {
-    const q = searchQuery.trim();
-    if (!q) return;
-    setError('');
-
-    // 1. Try exact barcode match in local catalog
-    for (const p of catalog) {
-      const matched = p.units.find((u) => u.barcode === q);
-      if (matched) {
-        addItemToCart(p, matched);
-        setSearchQuery('');
-        setShowDropdown(false);
-        return;
-      }
-    }
-
-    // 2. Fallback to API exact barcode lookup
-    try {
-      const res = await apiFetch<{ product: ProductWithUnits; matched_unit: ProductUnit }>(
-        `/api/products/barcode/${encodeURIComponent(q)}`
-      );
-      addItemToCart(res.product, res.matched_unit);
-      setSearchQuery('');
-      setShowDropdown(false);
-      return;
-    } catch {
-      // Not a barcode — check if exactly 1 filtered product matches
-    }
-
-    if (filteredProducts.length === 1) {
-      const p = filteredProducts[0];
-      const base = p.units.find((u) => u.is_base === 1) ?? p.units[0];
-      if (base) {
-        addItemToCart(p, base);
-        setSearchQuery('');
-        setShowDropdown(false);
-        return;
-      }
-    }
-
-    setError(`Không tìm thấy sản phẩm khớp "${q}".`);
-  }
-
-  const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return catalog.slice(0, 18);
-    return catalog
-      .filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.sku.toLowerCase().includes(q) ||
-          p.units.some((u) => (u.barcode ?? '').toLowerCase().includes(q))
-      )
-      .slice(0, 20);
-  }, [catalog, searchQuery]);
 
   function changeCartUnit(itemKey: string, nextUnitId: string) {
     patchActiveTab((tab) => ({
@@ -561,71 +503,19 @@ export default function PosPage() {
         <div className="lg:col-span-8 space-y-4">
           {/* Search / Barcode Scanner Bar */}
           <div className="relative bg-white rounded-xl border border-slate-200 p-3">
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onFocus={() => setShowDropdown(true)}
-                  onBlur={() => setTimeout(() => setShowDropdown(false), 180)}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setShowDropdown(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleSearchSubmit();
-                    }
-                  }}
-                  placeholder="Quét mã vạch hoặc tìm tên hàng / SKU (F2)..."
-                  className="w-full pl-9 pr-4 py-2.5 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
-                />
-              </div>
-              <span className="hidden sm:inline-block text-[11px] text-slate-400 whitespace-nowrap px-2">
-                F2 tìm • F4 khách • F9 thanh toán
-              </span>
-            </div>
-
-            {showDropdown && searchQuery.trim() && (
-              <div className="absolute left-3 right-3 top-full mt-1 bg-white rounded-xl border border-slate-200 shadow-xl z-20 max-h-72 overflow-y-auto divide-y divide-slate-100">
-                {filteredProducts.length === 0 ? (
-                  <div className="p-4 text-sm text-slate-400 text-center">
-                    Nhấn Enter để tra mã vạch chính xác trên máy chủ...
-                  </div>
-                ) : (
-                  filteredProducts.map((p) => (
-                    <div key={p.id} className="p-2.5 hover:bg-slate-50">
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <span className="font-semibold text-sm text-slate-900">{p.name}</span>
-                        <span className="text-xs text-slate-500">
-                          Tồn: {p.total_stock} {p.base_unit}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {p.units.map((u) => (
-                          <button
-                            key={u.id}
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              addItemToCart(p, u);
-                              setSearchQuery('');
-                              setShowDropdown(false);
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-blue-50 hover:bg-[#0088ff] hover:text-white text-[#0070d6] text-xs font-semibold transition cursor-pointer"
-                          >
-                            {u.unit_name}: {formatVnd(u.sell_price)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
+            <ProductSearchInput
+              mode="pos"
+              inputRef={searchInputRef}
+              localCatalog={catalog}
+              placeholder="Quét mã vạch, gõ 6 số cuối hoặc tìm tên hàng / SKU (F2)..."
+              rightHint={
+                <span className="hidden sm:inline-block text-[11px] text-slate-400 whitespace-nowrap px-2">
+                  F2 tìm • F4 khách • F9 thanh toán
+                </span>
+              }
+              onSelect={(p, u) => addItemToCart(p, u)}
+              onNotFound={(q) => setError(`Không tìm thấy sản phẩm khớp "${q}".`)}
+            />
           </div>
 
           {/* Cart Table */}
