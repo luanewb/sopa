@@ -77,9 +77,11 @@ function highlightMatch(text: string, query: string): ReactNode {
   );
 }
 
+const EMPTY_CATALOG: ProductWithUnits[] = [];
+
 export default function ProductSearchInput({
   inputRef,
-  localCatalog = [],
+  localCatalog = EMPTY_CATALOG,
   mode,
   placeholder = 'Quét mã vạch, nhập 6 số cuối hoặc tên sản phẩm...',
   autoFocus = false,
@@ -93,9 +95,12 @@ export default function ProductSearchInput({
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ProductWithUnits[]>([]);
   const [loading, setLoading] = useState(false);
+  const [searchError, setSearchError] = useState('');
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
 
+  const localCatalogRef = useRef(localCatalog);
+  localCatalogRef.current = localCatalog;
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -110,15 +115,17 @@ export default function ProductSearchInput({
     const trimmed = query.trim();
     if (!trimmed) {
       abortRef.current?.abort();
-      setResults([]);
+      setResults((prev) => (prev.length === 0 ? prev : []));
       setLoading(false);
+      setSearchError('');
       setActiveIndex(0);
       return;
     }
 
-    const instantMatches = filterLocalCatalog(localCatalog, trimmed);
-    setResults(instantMatches);
+    const instantMatches = filterLocalCatalog(localCatalogRef.current, trimmed);
+    setResults((prev) => (prev.length === 0 && instantMatches.length === 0 ? prev : instantMatches));
     setActiveIndex(0);
+    setSearchError('');
 
     if (trimmed.length < 2) {
       abortRef.current?.abort();
@@ -141,11 +148,15 @@ export default function ProductSearchInput({
         if (currentReqId === reqIdRef.current) {
           setResults(res.products);
           setActiveIndex(0);
+          setSearchError('');
           setLoading(false);
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
         if (currentReqId === reqIdRef.current) {
+          setSearchError(
+            err instanceof Error && err.message ? err.message : 'Lỗi tìm kiếm sản phẩm.'
+          );
           setLoading(false);
         }
       }
@@ -154,7 +165,7 @@ export default function ProductSearchInput({
     return () => {
       clearTimeout(timer);
     };
-  }, [query, localCatalog]);
+  }, [query]);
 
   useEffect(() => {
     return () => {
@@ -169,6 +180,7 @@ export default function ProductSearchInput({
     setQuery('');
     setResults([]);
     setLoading(false);
+    setSearchError('');
     setOpen(false);
     setActiveIndex(0);
     requestAnimationFrame(() => activeInputRef.current?.focus());
@@ -180,6 +192,7 @@ export default function ProductSearchInput({
     setQuery('');
     setResults([]);
     setLoading(false);
+    setSearchError('');
     setOpen(false);
     setActiveIndex(0);
     activeInputRef.current?.focus();
@@ -221,6 +234,8 @@ export default function ProductSearchInput({
     }
 
     // 4. Fetch authoritative list from server
+    abortRef.current?.abort();
+    setSearchError('');
     const currentReqId = ++reqIdRef.current;
     setLoading(true);
     try {
@@ -246,8 +261,11 @@ export default function ProductSearchInput({
       setResults([]);
       setOpen(true);
       onNotFound?.(q);
-    } catch {
+    } catch (err) {
       if (currentReqId !== reqIdRef.current) return;
+      setSearchError(
+        err instanceof Error && err.message ? err.message : 'Lỗi tìm kiếm sản phẩm.'
+      );
       setLoading(false);
       onNotFound?.(q);
     }
@@ -318,6 +336,12 @@ export default function ProductSearchInput({
             <div className="p-4 text-sm text-slate-400 text-center flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin" />
               Đang tìm sản phẩm...
+            </div>
+          ) : searchError && results.length === 0 ? (
+            <div className="p-4 text-sm text-red-600 text-center">{searchError}</div>
+          ) : results.length === 0 && query.trim().length < 2 ? (
+            <div className="p-4 text-sm text-slate-400 text-center">
+              Nhập ít nhất 2 ký tự để tìm kiếm...
             </div>
           ) : results.length === 0 ? (
             <div className="p-4 text-sm text-slate-500 text-center">

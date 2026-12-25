@@ -224,6 +224,7 @@ export default function PurchasesPage() {
                 <ProductSearchInput
                   inputRef={searchRef}
                   mode="purchase"
+                  autoFocus
                   placeholder="Nhập mã barcode hoặc tên hàng hóa để tìm (hỗ trợ 6 số cuối)"
                   onSelect={(prod, unit) => addLine(prod, unit)}
                 />
