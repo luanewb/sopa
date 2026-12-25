@@ -132,16 +132,42 @@ if ($isAdmin) {
   Write-Host '      Luu y: Neu dien thoai cung Wi-Fi khong vao duoc, chay file local\mo-cong-lan-5180.bat' -ForegroundColor DarkYellow
 }
 
-# 6. Start hidden background server & wait for health check
-Write-Host '[6/6] Dang khoi chay server ngam tren port 5180...' -ForegroundColor Yellow
+# 6. Stop any old server on port 5180, start fresh background server & wait for health check
+Write-Host '[6/6] Dang khoi dong lai server ngam tren port 5180...' -ForegroundColor Yellow
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$WatchdogPidFile = Join-Path $LogDir 'watchdog.pid'
+$ServerPidFile = Join-Path $LogDir 'server.pid'
+
+if ((Test-PortListening -port $Port) -or (Test-Path $WatchdogPidFile) -or (Test-Path $ServerPidFile)) {
+  Write-Host '      Phat hien server cu dang chay - dang dung de nap ban build moi...' -ForegroundColor DarkYellow
+  Set-Content -Path $StopFlagFile -Value 'stop' -Encoding ASCII
+  foreach ($pidFile in @($WatchdogPidFile, $ServerPidFile)) {
+    if (Test-Path $pidFile) {
+      $oldPid = (Get-Content -Path $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+      if ($oldPid -and $oldPid -match '^\d+$') {
+        & cmd.exe /c "taskkill /F /T /PID $oldPid >nul 2>&1"
+      }
+      Remove-Item -Force $pidFile -ErrorAction SilentlyContinue
+    }
+  }
+  try {
+    $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    foreach ($c in $conns) {
+      Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+    }
+  } catch {}
+
+  for ($w = 0; $w -lt 10; $w++) {
+    if (-not (Test-PortListening -port $Port)) { break }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
 if (Test-Path $StopFlagFile) {
   Remove-Item -Force $StopFlagFile -ErrorAction SilentlyContinue
 }
 
-if (-not (Test-PortListening -port $Port)) {
-  Start-Process -FilePath 'wscript.exe' -ArgumentList '//B', '//Nologo', "`"$RunHiddenVbs`"" | Out-Null
-}
+Start-Process -FilePath 'wscript.exe' -ArgumentList '//B', '//Nologo', "`"$RunHiddenVbs`"" | Out-Null
 
 $healthy = $false
 $healthInfo = $null
