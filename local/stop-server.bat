@@ -17,7 +17,7 @@ if exist "%~dp0logs\server.pid" (
   del /f /q "%~dp0logs\server.pid" >nul 2>&1
 )
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$conns = Get-NetTCPConnection -LocalPort 5180 -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$targets = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.ProcessId -ne $PID) -and ($_.CommandLine -notlike '*Win32_Process*') -and (($_.CommandLine -like '*start-server.ps1*') -or ($_.CommandLine -like '*vite*5180*') -or ($_.CommandLine -like '*start:local*')) }; foreach ($p in $targets) { & taskkill.exe /F /T /PID $p.ProcessId *> $null }; $conns = Get-NetTCPConnection -LocalPort 5180 -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { & taskkill.exe /F /T /PID $c.OwningProcess *> $null }; Start-Sleep -Seconds 1"
 
 if exist "%~dp0logs\stop.flag" del /f /q "%~dp0logs\stop.flag" >nul 2>&1
 echo Da dung server SOPA POS Local thanh cong.
