@@ -142,7 +142,74 @@ export interface Category {
   id: string;
   name: string;
   description: string;
+  parent_id?: string | null;
+  sort_order?: number;
   product_count?: number;
+  created_at: string;
+}
+
+export type ProductType = 'basic' | 'variant' | 'multi_unit' | 'processed' | 'manufactured';
+
+export interface ProductWebInfo {
+  show_on_web: boolean;
+  is_featured: boolean;
+  is_new: boolean;
+  is_bestseller: boolean;
+  images: string[];
+  description_html: string;
+  collections: string[];
+  tags: string[];
+  seo_description: string;
+  seo_title: string;
+  seo_url: string;
+}
+
+export interface ProductMaterialItem {
+  id?: string;
+  material_product_id: string;
+  material_name: string;
+  material_sku?: string;
+  quantity: number;
+  unit_name: string;
+  unit_cost: number;
+}
+
+export interface MasterUnit {
+  id: string;
+  name: string;
+  is_system: number;
+  created_at: string;
+}
+
+export interface Manufacturer {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface ProductAttribute {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export interface UnitConversionPresetItem {
+  unit_name: string;
+  conversion_rate: number;
+  is_base: boolean;
+}
+
+export interface UnitConversionPreset {
+  id: string;
+  name: string;
+  items_json: string;
+  is_system: number;
+  created_at: string;
+}
+
+export interface ProductCollection {
+  id: string;
+  name: string;
   created_at: string;
 }
 
@@ -186,6 +253,12 @@ export interface Product {
   track_batch: number;
   is_active: number;
   notes: string;
+  product_type?: ProductType;
+  track_inventory?: number;
+  is_serial?: number;
+  variant_group_id?: string | null;
+  attributes_json?: string;
+  web_info_json?: string;
   total_stock: number;
   created_at: string;
   updated_at: string;
@@ -197,6 +270,7 @@ export interface ProductWithUnits extends Product {
 
 export interface ProductDetail extends ProductWithUnits {
   batches: InventoryBatch[];
+  materials?: ProductMaterialItem[];
 }
 
 export interface Customer {

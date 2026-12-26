@@ -381,6 +381,88 @@ body,
   color: #888888;
 }
 
+/* ===== Suno Tag Chips, Help Popover & Rich Text Toolbar ===== */
+.suno-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background-color: #91b8d0;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 2px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.suno-tag-chip button {
+  background: transparent;
+  border: 0;
+  color: #ffffff;
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  font-size: 13px;
+  opacity: 0.9;
+}
+.suno-tag-chip button:hover {
+  opacity: 1;
+}
+
+.suno-help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.suno-help-tip .suno-help-popover {
+  display: none;
+  position: absolute;
+  right: 26px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 260px;
+  background: #ffffff;
+  border: 1px solid #cccccc;
+  border-radius: 3px;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+  z-index: 40;
+  text-align: left;
+  font-weight: 400;
+  color: #393939;
+}
+.suno-help-tip:hover .suno-help-popover {
+  display: block;
+}
+
+.suno-rte-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  background-color: #8fbcd4;
+  color: #ffffff;
+  border: 1px solid #7aaec9;
+  margin-left: -1px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.suno-rte-btn:first-child {
+  margin-left: 0;
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 2px;
+}
+.suno-rte-btn:last-child {
+  border-top-right-radius: 2px;
+  border-bottom-right-radius: 2px;
+}
+.suno-rte-btn:hover {
+  background-color: #6ea7c5;
+}
+
 /* Receipt preview thermal paper style */
 .receipt-paper {
   font-family: 'Courier New', Courier, monospace;
