@@ -540,7 +540,8 @@ const createPoSchema = z.object({
   supplier_id: z.string().trim().optional().nullable(),
   discount_amount: z.coerce.number().int().min(0).optional().default(0),
   paid_amount: z.coerce.number().int().min(0).optional().default(0),
-  payment_method: z.enum(['cash', 'transfer']).optional().default('cash'),
+  payment_method: z.enum(['cash', 'transfer', 'card']).optional().default('cash'),
+  status: z.enum(['completed', 'draft']).optional().default('completed'),
   received_at: z.string().trim().optional(),
   notes: z.string().trim().max(400).optional().default(''),
   items: z
@@ -550,6 +551,7 @@ const createPoSchema = z.object({
         unit_id: z.string().min(1),
         quantity: z.coerce.number().positive('Số lượng nhập phải lớn hơn 0'),
         unit_cost: z.coerce.number().int().min(0, 'Đơn giá nhập không được âm'),
+        sell_price: z.coerce.number().int().min(0).optional(),
         vat_rate: z.coerce.number().optional().default(0),
         batch_code: z.string().trim().max(60).optional().default(''),
         expiry_date: z.string().trim().optional().nullable(),
@@ -570,6 +572,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
   }
 
   const data = parsed.data;
+  const isDraft = data.status === 'draft';
   const supplierId = data.supplier_id?.trim() ? data.supplier_id.trim() : null;
   if (supplierId) {
     const sup = await c.env.DB.prepare('SELECT id FROM suppliers WHERE id = ?')
@@ -588,6 +591,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
 
   // Track running stock & cost per product inside this PO (handles duplicate product lines)
   const runningState = new Map<string, { stock: number; cost: number }>();
+  const unitSellPriceUpdates = new Map<string, number>();
 
   let subtotal = 0;
   let totalVat = 0;
@@ -597,7 +601,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
   for (const item of data.items) {
     const row = await c.env.DB.prepare(
       `SELECT p.id as product_id, p.cost_price, p.stock_qty as current_stock,
-              pu.id as unit_id, pu.unit_name, pu.conversion_rate
+              pu.id as unit_id, pu.unit_name, pu.conversion_rate, pu.sell_price as current_sell_price
        FROM products p
        INNER JOIN product_units pu ON pu.product_id = p.id
        WHERE p.id = ? AND pu.id = ?`
@@ -610,6 +614,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
         unit_id: string;
         unit_name: string;
         conversion_rate: number;
+        current_sell_price: number;
       }>();
 
     if (!row) {
@@ -626,6 +631,44 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
     subtotal += lineSub;
     totalVat += lineVat;
 
+    if (item.sell_price !== undefined && item.sell_price !== row.current_sell_price) {
+      unitSellPriceUpdates.set(row.unit_id, item.sell_price);
+    }
+
+    const batchCode = item.batch_code || `LO-${compactDateKey(todayVn)}`;
+    const expiryDate =
+      item.expiry_date && item.expiry_date.trim().length >= 8
+        ? item.expiry_date.trim().slice(0, 10)
+        : null;
+
+    if (isDraft) {
+      itemStmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO purchase_order_items (
+            id, purchase_order_id, product_id, unit_id, unit_name, conversion_rate,
+            quantity, base_quantity, unit_cost, vat_rate, vat_amount, line_total,
+            batch_code, expiry_date, batch_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+        ).bind(
+          crypto.randomUUID(),
+          poId,
+          row.product_id,
+          row.unit_id,
+          row.unit_name,
+          row.conversion_rate,
+          item.quantity,
+          baseQty,
+          item.unit_cost,
+          item.vat_rate,
+          lineVat,
+          lineTotal,
+          batchCode,
+          expiryDate
+        )
+      );
+      continue;
+    }
+
     // Weighted average cost calculation
     const prev = runningState.get(row.product_id) ?? {
       stock: Math.max(0, Number(row.current_stock ?? 0)),
@@ -639,11 +682,6 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
     runningState.set(row.product_id, { stock: nextTotalQty, cost: newAvgCost });
 
     const batchId = crypto.randomUUID();
-    const batchCode = item.batch_code || `LO-${compactDateKey(todayVn)}`;
-    const expiryDate =
-      item.expiry_date && item.expiry_date.trim().length >= 8
-        ? item.expiry_date.trim().slice(0, 10)
-        : null;
 
     itemStmts.push(
       c.env.DB.prepare(
@@ -696,7 +734,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
   }
   const debtAmount = totalAmount - data.paid_amount;
 
-  if (debtAmount > 0 && !supplierId) {
+  if (!isDraft && debtAmount > 0 && !supplierId) {
     return c.json(
       { error: 'Vui lòng chọn nhà cung cấp khi ghi công nợ phiếu nhập.' },
       400
@@ -708,7 +746,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
       `INSERT INTO purchase_orders (
         id, po_code, supplier_id, user_id, subtotal, discount_amount, vat_amount,
         total_amount, paid_amount, debt_amount, status, notes, received_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       poId,
       poCode,
@@ -720,6 +758,7 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
       totalAmount,
       data.paid_amount,
       debtAmount,
+      isDraft ? 'draft' : 'completed',
       data.notes,
       receivedAt,
       now
@@ -728,7 +767,175 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
 
   stmts.push(...itemStmts);
 
-  // Update weighted average cost on each product
+  if (!isDraft) {
+    // Update weighted average cost on each product
+    for (const [productId, state] of runningState.entries()) {
+      stmts.push(
+        c.env.DB.prepare('UPDATE products SET cost_price = ?, updated_at = ? WHERE id = ?').bind(
+          state.cost,
+          now,
+          productId
+        )
+      );
+    }
+
+    // Update sell price on units if user modified them in purchase form
+    for (const [unitId, newSellPrice] of unitSellPriceUpdates.entries()) {
+      stmts.push(
+        c.env.DB.prepare('UPDATE product_units SET sell_price = ? WHERE id = ?').bind(
+          newSellPrice,
+          unitId
+        )
+      );
+    }
+
+    // Update supplier debt
+    if (debtAmount > 0 && supplierId) {
+      stmts.push(
+        c.env.DB.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = ? WHERE id = ?').bind(
+          debtAmount,
+          now,
+          supplierId
+        )
+      );
+    }
+
+    // Cashbook expense for paid portion
+    if (data.paid_amount > 0) {
+      const pcCode = await generatePcCode(c.env.DB);
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO cashbook_transactions (id, tx_code, tx_type, category, amount, payment_method, reference_id, description, user_id, tx_date, created_at)
+           VALUES (?, ?, 'expense', 'nhap_hang', ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          crypto.randomUUID(),
+          pcCode,
+          data.paid_amount,
+          data.payment_method,
+          poCode,
+          `Thanh toán phiếu nhập ${poCode}`,
+          user.id,
+          todayVn,
+          now
+        )
+      );
+    }
+  }
+
+  await c.env.DB.batch(stmts);
+
+  return c.json(
+    {
+      purchase_order: {
+        id: poId,
+        po_code: poCode,
+        status: isDraft ? 'draft' : 'completed',
+        subtotal,
+        discount_amount: data.discount_amount,
+        vat_amount: totalVat,
+        total_amount: totalAmount,
+        paid_amount: data.paid_amount,
+        debt_amount: debtAmount,
+        received_at: receivedAt,
+      },
+      message: isDraft ? `Đã lưu tạm phiếu nhập ${poCode}.` : `Đã tạo phiếu nhập ${poCode}.`,
+    },
+    201
+  );
+});
+
+inventoryRoutes.post('/purchase-orders/:id/complete', async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => ({}));
+  const parsedBody = z
+    .object({
+      payment_method: z.enum(['cash', 'transfer', 'card']).optional().default('cash'),
+    })
+    .safeParse(body);
+  const paymentMethod = parsedBody.success ? parsedBody.data.payment_method : 'cash';
+
+  const po = await c.env.DB.prepare('SELECT * FROM purchase_orders WHERE id = ?')
+    .bind(id)
+    .first<PurchaseOrder>();
+  if (!po) {
+    return c.json({ error: 'Không tìm thấy phiếu nhập hàng.' }, 404);
+  }
+  if (po.status !== 'draft') {
+    return c.json({ error: 'Chỉ có thể hoàn thành phiếu nhập đang ở trạng thái lưu tạm.' }, 400);
+  }
+  if (po.debt_amount > 0 && !po.supplier_id) {
+    return c.json(
+      { error: 'Vui lòng chọn nhà cung cấp khi ghi công nợ phiếu nhập.' },
+      400
+    );
+  }
+
+  const { results: items } = await c.env.DB.prepare(
+    'SELECT * FROM purchase_order_items WHERE purchase_order_id = ?'
+  )
+    .bind(id)
+    .all<PurchaseOrderItem>();
+  if (items.length === 0) {
+    return c.json({ error: 'Phiếu nhập tạm không có sản phẩm nào.' }, 400);
+  }
+
+  const now = new Date().toISOString();
+  const todayVn = getVietnamDateKey();
+  const runningState = new Map<string, { stock: number; cost: number }>();
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const item of items) {
+    const prod = await c.env.DB.prepare(
+      'SELECT id, cost_price, stock_qty as current_stock FROM products WHERE id = ?'
+    )
+      .bind(item.product_id)
+      .first<{ id: string; cost_price: number; current_stock: number }>();
+    if (!prod) continue;
+
+    const convRate = item.conversion_rate > 0 ? item.conversion_rate : 1;
+    const baseQty = item.base_quantity > 0 ? item.base_quantity : Number((item.quantity * convRate).toFixed(4));
+    const baseUnitCost = Math.round(item.unit_cost / convRate);
+    const prev = runningState.get(prod.id) ?? {
+      stock: Math.max(0, Number(prod.current_stock ?? 0)),
+      cost: prod.cost_price,
+    };
+    const nextTotalQty = prev.stock + baseQty;
+    const newAvgCost =
+      nextTotalQty > 0
+        ? Math.round((prev.stock * prev.cost + baseQty * baseUnitCost) / nextTotalQty)
+        : baseUnitCost;
+    runningState.set(prod.id, { stock: nextTotalQty, cost: newAvgCost });
+
+    const batchId = crypto.randomUUID();
+    const batchCode = item.batch_code || `LO-${compactDateKey(todayVn)}`;
+
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO inventory_batches (id, product_id, batch_code, expiry_date, quantity, cost_price, received_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(batchId, prod.id, batchCode, item.expiry_date || null, baseQty, baseUnitCost, po.received_at || now, now),
+      c.env.DB.prepare('UPDATE purchase_order_items SET batch_id = ? WHERE id = ?').bind(
+        batchId,
+        item.id
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO stock_movements (id, product_id, batch_id, movement_type, quantity_change, unit_cost, reference_id, notes, user_id, created_at)
+         VALUES (?, ?, ?, 'purchase', ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        crypto.randomUUID(),
+        prod.id,
+        batchId,
+        baseQty,
+        baseUnitCost,
+        po.po_code,
+        `Nhập hàng ${po.po_code} (${item.quantity} ${item.unit_name})`,
+        user.id,
+        now
+      )
+    );
+  }
+
   for (const [productId, state] of runningState.entries()) {
     stmts.push(
       c.env.DB.prepare('UPDATE products SET cost_price = ?, updated_at = ? WHERE id = ?').bind(
@@ -739,19 +946,17 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
     );
   }
 
-  // Update supplier debt
-  if (debtAmount > 0 && supplierId) {
+  if (po.debt_amount > 0 && po.supplier_id) {
     stmts.push(
       c.env.DB.prepare('UPDATE suppliers SET debt = debt + ?, updated_at = ? WHERE id = ?').bind(
-        debtAmount,
+        po.debt_amount,
         now,
-        supplierId
+        po.supplier_id
       )
     );
   }
 
-  // Cashbook expense for paid portion
-  if (data.paid_amount > 0) {
+  if (po.paid_amount > 0) {
     const pcCode = await generatePcCode(c.env.DB);
     stmts.push(
       c.env.DB.prepare(
@@ -760,10 +965,10 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
       ).bind(
         crypto.randomUUID(),
         pcCode,
-        data.paid_amount,
-        data.payment_method,
-        poCode,
-        `Thanh toán phiếu nhập ${poCode}`,
+        po.paid_amount,
+        paymentMethod,
+        po.po_code,
+        `Thanh toán phiếu nhập ${po.po_code}`,
         user.id,
         todayVn,
         now
@@ -771,24 +976,27 @@ inventoryRoutes.post('/purchase-orders', async (c) => {
     );
   }
 
-  await c.env.DB.batch(stmts);
-
-  return c.json(
-    {
-      purchase_order: {
-        id: poId,
-        po_code: poCode,
-        subtotal,
-        discount_amount: data.discount_amount,
-        vat_amount: totalVat,
-        total_amount: totalAmount,
-        paid_amount: data.paid_amount,
-        debt_amount: debtAmount,
-      },
-      message: `Đã tạo phiếu nhập ${poCode}.`,
-    },
-    201
+  stmts.push(
+    c.env.DB.prepare("UPDATE purchase_orders SET status = 'completed' WHERE id = ?").bind(id)
   );
+
+  await c.env.DB.batch(stmts);
+  return c.json({ ok: true, message: `Đã hoàn thành phiếu nhập ${po.po_code}.` });
+});
+
+inventoryRoutes.delete('/purchase-orders/:id', async (c) => {
+  const id = c.req.param('id');
+  const po = await c.env.DB.prepare('SELECT id, po_code, status FROM purchase_orders WHERE id = ?')
+    .bind(id)
+    .first<{ id: string; po_code: string; status: string }>();
+  if (!po) {
+    return c.json({ error: 'Không tìm thấy phiếu nhập hàng.' }, 404);
+  }
+  if (po.status !== 'draft') {
+    return c.json({ error: 'Chỉ được phép xóa phiếu nhập đang lưu tạm.' }, 400);
+  }
+  await c.env.DB.prepare('DELETE FROM purchase_orders WHERE id = ?').bind(id).run();
+  return c.json({ ok: true, message: `Đã xóa phiếu tạm ${po.po_code}.` });
 });
 
 inventoryRoutes.get('/batches', async (c) => {

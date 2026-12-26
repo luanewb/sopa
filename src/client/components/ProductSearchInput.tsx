@@ -9,6 +9,9 @@ interface ProductSearchInputProps {
   mode: 'pos' | 'purchase' | 'stocktake';
   placeholder?: string;
   autoFocus?: boolean;
+  autoSelectSingle?: boolean;
+  hideSearchIcon?: boolean;
+  inputClassName?: string;
   rightHint?: ReactNode;
   onSelect: (product: ProductWithUnits, unit: ProductUnit, matchedBarcode: string | null) => void;
   onNotFound?: (query: string) => void;
@@ -85,6 +88,9 @@ export default function ProductSearchInput({
   mode,
   placeholder = 'Quét mã vạch, nhập 6 số cuối hoặc tên sản phẩm...',
   autoFocus = false,
+  autoSelectSingle = false,
+  hideSearchIcon = false,
+  inputClassName,
   rightHint,
   onSelect,
   onNotFound,
@@ -101,6 +107,9 @@ export default function ProductSearchInput({
 
   const localCatalogRef = useRef(localCatalog);
   localCatalogRef.current = localCatalog;
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const committedRef = useRef(false);
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -146,6 +155,14 @@ export default function ProductSearchInput({
           { signal: controller.signal }
         );
         if (currentReqId === reqIdRef.current) {
+          if (autoSelectSingle && res.products.length === 1) {
+            const only = res.products[0];
+            const unit = resolvePreferredUnit(only, trimmed);
+            if (unit) {
+              commitSelection(only, unit, unit.barcode ?? only.sku);
+              return;
+            }
+          }
           setResults(res.products);
           setActiveIndex(0);
           setSearchError('');
@@ -165,7 +182,7 @@ export default function ProductSearchInput({
     return () => {
       clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, autoSelectSingle]);
 
   useEffect(() => {
     return () => {
@@ -174,9 +191,10 @@ export default function ProductSearchInput({
   }, []);
 
   function commitSelection(product: ProductWithUnits, unit: ProductUnit, matchedBarcode: string | null) {
+    committedRef.current = true;
     abortRef.current?.abort();
     reqIdRef.current++;
-    onSelect(product, unit, matchedBarcode);
+    onSelectRef.current(product, unit, matchedBarcode);
     setQuery('');
     setResults([]);
     setLoading(false);
@@ -199,6 +217,7 @@ export default function ProductSearchInput({
   }
 
   async function handleEnterSubmit() {
+    if (committedRef.current) return;
     const q = query.trim();
     if (!q) return;
 
@@ -275,7 +294,9 @@ export default function ProductSearchInput({
     <div className="relative w-full">
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          {!hideSearchIcon && (
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          )}
           <input
             ref={activeInputRef}
             type="text"
@@ -285,6 +306,7 @@ export default function ProductSearchInput({
             }}
             onBlur={() => setTimeout(() => setOpen(false), 180)}
             onChange={(e) => {
+              committedRef.current = false;
               setQuery(e.target.value);
               setOpen(true);
             }}
@@ -309,7 +331,10 @@ export default function ProductSearchInput({
               }
             }}
             placeholder={placeholder}
-            className="w-full pl-9 pr-14 py-2.5 rounded-lg border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]"
+            className={
+              inputClassName ??
+              `w-full ${hideSearchIcon ? 'pl-3' : 'pl-9'} pr-14 py-2.5 rounded-lg border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]`
+            }
           />
           <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
             {loading && <Loader2 className="w-4 h-4 text-slate-400 animate-spin" />}
