@@ -38,7 +38,7 @@ import { ApiError, apiFetch } from '../lib/api';
 import { formatMoney, SunoModal } from '../components/SunoUI';
 import ReceiptPrintModal from '../components/ReceiptPrintModal';
 import ShiftModal from '../components/ShiftModal';
-import ProductSearchInput from '../components/ProductSearchInput';
+import ProductSearchInput, { type ProductSearchInputHandle } from '../components/ProductSearchInput';
 
 interface CartItem {
   key: string;
@@ -151,8 +151,35 @@ export default function PosPage() {
   const [issueEinvoiceOnCheckout, setIssueEinvoiceOnCheckout] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchHandleRef = useRef<ProductSearchInputHandle>(null);
   const customerInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
+
+  const qtyScanRef = useRef<{
+    itemKey: string | null;
+    qtyBeforeBurst: number;
+    chars: string;
+    startTime: number;
+    lastKeyTime: number;
+    fastCount: number;
+    isScannerBurst: boolean;
+    flushTimer: ReturnType<typeof setTimeout> | null;
+  }>({
+    itemKey: null,
+    qtyBeforeBurst: 1,
+    chars: '',
+    startTime: 0,
+    lastKeyTime: 0,
+    fastCount: 0,
+    isScannerBurst: false,
+    flushTimer: null,
+  });
+
+  const focusSearch = useCallback(() => {
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+  }, []);
 
   const [tabs, setTabs] = useState<OrderTab[]>(() => [makeTab('#1'), makeTab('#2'), makeTab('#3')]);
   const [activeTabId, setActiveTabId] = useState<string>(() => '');
@@ -160,6 +187,30 @@ export default function PosPage() {
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
   );
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
+  const resetQtyScan = useCallback(() => {
+    const tr = qtyScanRef.current;
+    if (tr.flushTimer) {
+      clearTimeout(tr.flushTimer);
+      tr.flushTimer = null;
+    }
+    tr.itemKey = null;
+    tr.chars = '';
+    tr.startTime = 0;
+    tr.lastKeyTime = 0;
+    tr.fastCount = 0;
+    tr.isScannerBurst = false;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (qtyScanRef.current.flushTimer) {
+        clearTimeout(qtyScanRef.current.flushTimer);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeTabId && tabs[0]) setActiveTabId(tabs[0].id);
@@ -335,6 +386,36 @@ export default function PosPage() {
     return { subtotal, orderDiscount, pointsDiscount, vat, payable, paidTotal, change, debt, earnPoints };
   }, [activeTab, pointsEarnRate, pointsRedeemValue, vatIncluded]);
 
+  const restoreItemQty = useCallback(
+    (itemKey: string, qty: number) => {
+      patchActive((t) => ({
+        ...t,
+        items: t.items.map((x) => (x.key === itemKey ? { ...x, quantity: qty } : x)),
+      }));
+    },
+    [patchActive]
+  );
+
+  const flushQtyScannerBurst = useCallback(
+    (inputEl: HTMLInputElement | null) => {
+      const tr = qtyScanRef.current;
+      const itemKey = tr.itemKey;
+      const qtyToRestore = tr.qtyBeforeBurst;
+      const code = tr.chars.trim();
+      resetQtyScan();
+      if (itemKey) {
+        restoreItemQty(itemKey, qtyToRestore);
+      }
+      inputEl?.blur();
+      if (code) {
+        searchHandleRef.current?.scanBarcode(code);
+      } else {
+        focusSearch();
+      }
+    },
+    [focusSearch, resetQtyScan, restoreItemQty]
+  );
+
   const addProductToCart = useCallback(
     (product: ProductWithUnits, unitOverride?: ProductUnit) => {
       const unit = unitOverride ?? product.units.find((u) => u.is_base === 1) ?? product.units[0];
@@ -372,8 +453,9 @@ export default function PosPage() {
           ],
         };
       });
+      focusSearch();
     },
-    [flash, patchActive]
+    [flash, focusSearch, patchActive]
   );
 
   const handleCheckout = useCallback(
@@ -487,11 +569,58 @@ export default function PosPage() {
         void handleCheckout('print');
       } else if (e.key === 'Escape') {
         setDiscountPopover(null);
+        focusSearch();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handleCheckout]);
+  }, [focusSearch, handleCheckout]);
+
+  // Global barcode scanner capture when focus is not inside a text/form input
+  useEffect(() => {
+    const anyOverlayOpen =
+      showQuickCust ||
+      reportModalOpen ||
+      returnModalOpen ||
+      Boolean(shiftModalMode) ||
+      Boolean(receiptOrder) ||
+      Boolean(discountPopover) ||
+      showPromoPop ||
+      showSplitPay;
+
+    const onCaptureKey = (e: KeyboardEvent) => {
+      if (anyOverlayOpen) return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key.length !== 1 || e.key === ' ') return;
+
+      const active = document.activeElement as HTMLElement | null;
+      const tag = active?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        active?.isContentEditable
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      searchHandleRef.current?.receiveExternalChar(e.key);
+    };
+
+    window.addEventListener('keydown', onCaptureKey, { capture: true });
+    return () => window.removeEventListener('keydown', onCaptureKey, { capture: true });
+  }, [
+    discountPopover,
+    receiptOrder,
+    reportModalOpen,
+    returnModalOpen,
+    shiftModalMode,
+    showPromoPop,
+    showQuickCust,
+    showSplitPay,
+  ]);
 
   async function openPosReport() {
     setReportModalOpen(true);
@@ -536,6 +665,7 @@ export default function PosPage() {
       setQuickCustName('');
       setQuickCustPhone('');
       flash('ok', `Đã thêm khách hàng ${res.customer.name}`);
+      focusSearch();
     } catch (err) {
       flash('err', err instanceof ApiError ? err.message : 'Không thể thêm khách hàng.');
     }
@@ -545,17 +675,20 @@ export default function PosPage() {
     const t = makeTab(`#${tabs.length + 1}`);
     setTabs((prev) => [...prev, t]);
     setActiveTabId(t.id);
+    focusSearch();
   }
 
   function removeCurrentTab() {
     if (tabs.length <= 1) {
       patchActive((t) => ({ ...makeTab(t.label), id: t.id }));
+      focusSearch();
       return;
     }
     const idx = tabs.findIndex((t) => t.id === activeTab.id);
     const next = tabs.filter((t) => t.id !== activeTab.id);
     setTabs(next);
     setActiveTabId(next[Math.max(0, idx - 1)].id);
+    focusSearch();
   }
 
   const vietQrUrl =
@@ -580,6 +713,8 @@ export default function PosPage() {
           <div className="w-[330px] max-w-full">
             <ProductSearchInput
               inputRef={searchInputRef}
+              handleRef={searchHandleRef}
+              localCatalog={catalog}
               mode="pos"
               autoFocus
               autoSelectSingle
@@ -707,7 +842,10 @@ export default function PosPage() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveTabId(tab.id)}
+                    onClick={() => {
+                      setActiveTabId(tab.id);
+                      focusSearch();
+                    }}
                     className={`min-w-[84px] h-[42px] px-4 text-[15px] flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap border border-[#d5d5d5] transition-colors ${
                       isActive
                         ? 'bg-white text-[#393939] font-semibold border-t-[3px] border-t-[#0b87c9] border-b-white rounded-t-[2px] -mb-px z-10'
@@ -813,6 +951,8 @@ export default function PosPage() {
                                         : x
                                     ),
                                   }));
+                                  e.currentTarget.blur();
+                                  focusSearch();
                                 }}
                                 className="border border-[#d5d5d5] rounded-[2px] px-1 text-[11px] bg-white"
                               >
@@ -832,8 +972,115 @@ export default function PosPage() {
                             type="number"
                             min={0.01}
                             step="any"
+                            data-pos-qty-input={it.key}
                             value={it.quantity}
+                            onFocus={(e) => {
+                              resetQtyScan();
+                              e.currentTarget.select();
+                            }}
+                            onBlur={() => {
+                              if (!qtyScanRef.current.isScannerBurst) {
+                                resetQtyScan();
+                              }
+                            }}
+                            onWheel={(e) => e.currentTarget.blur()}
+                            onKeyDown={(e) => {
+                              if (e.ctrlKey || e.altKey || e.metaKey) return;
+                              const tr = qtyScanRef.current;
+                              const now = performance.now();
+                              const gap = now - tr.lastKeyTime;
+
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                if (tr.itemKey === it.key && tr.isScannerBurst) {
+                                  restoreItemQty(it.key, tr.qtyBeforeBurst);
+                                }
+                                resetQtyScan();
+                                e.currentTarget.blur();
+                                focusSearch();
+                                return;
+                              }
+
+                              if (e.key === 'Enter' || e.key === 'Tab') {
+                                const looksLikeScan =
+                                  tr.itemKey === it.key &&
+                                  (tr.isScannerBurst ||
+                                    (tr.chars.length >= 5 &&
+                                      gap <= 150 &&
+                                      (now - tr.startTime) / tr.chars.length <= 85) ||
+                                    (tr.chars.length >= 6 && gap <= 250));
+                                if (looksLikeScan) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  flushQtyScannerBurst(e.currentTarget);
+                                  return;
+                                }
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  resetQtyScan();
+                                  e.currentTarget.blur();
+                                  focusSearch();
+                                  return;
+                                }
+                                resetQtyScan();
+                                return;
+                              }
+
+                              if (e.key.length > 1) {
+                                resetQtyScan();
+                                return;
+                              }
+
+                              if (tr.itemKey !== it.key || tr.chars.length === 0 || gap > 120) {
+                                if (tr.flushTimer) {
+                                  clearTimeout(tr.flushTimer);
+                                  tr.flushTimer = null;
+                                }
+                                const liveQty =
+                                  activeTabRef.current?.items.find((x) => x.key === it.key)
+                                    ?.quantity ?? it.quantity;
+                                tr.itemKey = it.key;
+                                tr.qtyBeforeBurst = liveQty;
+                                tr.chars = e.key;
+                                tr.startTime = now;
+                                tr.lastKeyTime = now;
+                                tr.fastCount = 0;
+                                tr.isScannerBurst = false;
+                                return;
+                              }
+
+                              tr.chars += e.key;
+                              tr.lastKeyTime = now;
+                              if (gap <= 80) {
+                                tr.fastCount++;
+                              }
+                              if (!tr.isScannerBurst && tr.chars.length >= 4 && tr.fastCount >= 3) {
+                                tr.isScannerBurst = true;
+                                restoreItemQty(it.key, tr.qtyBeforeBurst);
+                              }
+                              if (tr.isScannerBurst) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (tr.flushTimer) {
+                                  clearTimeout(tr.flushTimer);
+                                  tr.flushTimer = null;
+                                }
+                                if (tr.chars.length >= 6) {
+                                  const targetInput = e.currentTarget;
+                                  tr.flushTimer = setTimeout(() => {
+                                    flushQtyScannerBurst(targetInput);
+                                  }, 140);
+                                }
+                              }
+                            }}
                             onChange={(e) => {
+                              if (
+                                qtyScanRef.current.isScannerBurst &&
+                                qtyScanRef.current.itemKey === it.key
+                              ) {
+                                return;
+                              }
                               const val = Math.max(0.01, Number(e.target.value) || 0.01);
                               patchActive((t) => ({
                                 ...t,
@@ -886,6 +1133,7 @@ export default function PosPage() {
                                 ...t,
                                 items: t.items.filter((x) => x.key !== it.key),
                               }));
+                              focusSearch();
                             }}
                             className="w-[28px] h-[28px] rounded-[3px] bg-[#d15b47] hover:bg-[#b74635] text-white inline-flex items-center justify-center cursor-pointer transition-colors"
                             title="Xóa dòng"
@@ -955,7 +1203,10 @@ export default function PosPage() {
                       {activeTab?.customer && (
                         <button
                           type="button"
-                          onClick={() => patchActive((t) => ({ ...t, customer: null, pointsUsed: 0 }))}
+                          onClick={() => {
+                            patchActive((t) => ({ ...t, customer: null, pointsUsed: 0 }));
+                            focusSearch();
+                          }}
                           className="px-1.5 bg-white border border-[#d5d5d5] rounded-[2px] text-[#888] hover:text-red-500 cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
@@ -980,6 +1231,7 @@ export default function PosPage() {
                                 patchActive((t) => ({ ...t, customer: c }));
                                 setCustomerQuery('');
                                 setShowCustDropdown(false);
+                                focusSearch();
                               }}
                               className="w-full text-left px-2.5 py-1.5 hover:bg-[#eef5fb] border-b border-[#f0f0f0] text-[12px] cursor-pointer"
                             >
@@ -1250,9 +1502,10 @@ export default function PosPage() {
             <div className="grid grid-cols-12 gap-1.5 mt-2">
               <button
                 type="button"
-                onClick={() =>
-                  patchActive((t) => ({ ...makeTab(t.label), id: t.id }))
-                }
+                onClick={() => {
+                  patchActive((t) => ({ ...makeTab(t.label), id: t.id }));
+                  focusSearch();
+                }}
                 className="col-span-2 h-[40px] rounded-[3px] bg-[#cccccc] hover:bg-[#b5b5b5] text-white font-semibold text-[13px] cursor-pointer"
               >
                 HỦY
@@ -1294,6 +1547,8 @@ export default function PosPage() {
               onChange={(e) => {
                 setCatFilter(e.target.value);
                 setGridPage(1);
+                e.currentTarget.blur();
+                focusSearch();
               }}
               className="suno-select h-[32px] min-w-[180px]"
             >
@@ -1306,9 +1561,11 @@ export default function PosPage() {
             </select>
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
                 setSortMode('new');
                 setGridPage(1);
+                e.currentTarget.blur();
+                focusSearch();
               }}
               className={`suno-btn h-[32px] ${sortMode === 'new' ? 'suno-btn-primary' : 'suno-btn-outline'}`}
             >
@@ -1316,9 +1573,11 @@ export default function PosPage() {
             </button>
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
                 setSortMode('best');
                 setGridPage(1);
+                e.currentTarget.blur();
+                focusSearch();
               }}
               className={`suno-btn h-[32px] ${sortMode === 'best' ? 'suno-btn-primary' : 'suno-btn-outline'}`}
             >
@@ -1383,7 +1642,11 @@ export default function PosPage() {
               <button
                 type="button"
                 disabled={gridPage <= 1}
-                onClick={() => setGridPage(1)}
+                onClick={(e) => {
+                  setGridPage(1);
+                  e.currentTarget.blur();
+                  focusSearch();
+                }}
                 className="px-1.5 py-0.5 border border-[#ddd] rounded-[2px] disabled:opacity-40 cursor-pointer"
               >
                 <ChevronsLeft className="w-3.5 h-3.5" />
@@ -1391,7 +1654,11 @@ export default function PosPage() {
               <button
                 type="button"
                 disabled={gridPage <= 1}
-                onClick={() => setGridPage((p) => Math.max(1, p - 1))}
+                onClick={(e) => {
+                  setGridPage((p) => Math.max(1, p - 1));
+                  e.currentTarget.blur();
+                  focusSearch();
+                }}
                 className="px-1.5 py-0.5 border border-[#ddd] rounded-[2px] disabled:opacity-40 cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1402,7 +1669,11 @@ export default function PosPage() {
               <button
                 type="button"
                 disabled={gridPage >= totalGridPages}
-                onClick={() => setGridPage((p) => Math.min(totalGridPages, p + 1))}
+                onClick={(e) => {
+                  setGridPage((p) => Math.min(totalGridPages, p + 1));
+                  e.currentTarget.blur();
+                  focusSearch();
+                }}
                 className="px-1.5 py-0.5 border border-[#ddd] rounded-[2px] disabled:opacity-40 cursor-pointer"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -1410,7 +1681,11 @@ export default function PosPage() {
               <button
                 type="button"
                 disabled={gridPage >= totalGridPages}
-                onClick={() => setGridPage(totalGridPages)}
+                onClick={(e) => {
+                  setGridPage(totalGridPages);
+                  e.currentTarget.blur();
+                  focusSearch();
+                }}
                 className="px-1.5 py-0.5 border border-[#ddd] rounded-[2px] disabled:opacity-40 cursor-pointer"
               >
                 <ChevronsRight className="w-3.5 h-3.5" />
@@ -1466,7 +1741,10 @@ export default function PosPage() {
           <>
             <div
               className="fixed inset-0 z-40"
-              onClick={() => setDiscountPopover(null)}
+              onClick={() => {
+                setDiscountPopover(null);
+                focusSearch();
+              }}
             />
             <div
               style={{ top: discountPopover.top, left: discountPopover.left }}
@@ -1482,7 +1760,10 @@ export default function PosPage() {
                 <span className="text-[16px] font-semibold">Giảm giá</span>
                 <button
                   type="button"
-                  onClick={() => setDiscountPopover(null)}
+                  onClick={() => {
+                    setDiscountPopover(null);
+                    focusSearch();
+                  }}
                   className="absolute right-2 w-[26px] h-[26px] rounded-[3px] bg-[#0a77b3] hover:bg-[#086294] border border-white/25 text-white flex items-center justify-center cursor-pointer"
                   title="Đóng"
                 >
@@ -1520,6 +1801,7 @@ export default function PosPage() {
                       if (e.key === 'Enter' || e.key === 'Escape') {
                         e.preventDefault();
                         setDiscountPopover(null);
+                        focusSearch();
                       }
                     }}
                     className="flex-1 h-[36px] px-2.5 border border-[#ccc] rounded-[3px] text-right text-[14px] text-[#393939] focus:outline-none focus:border-[#0b87c9]"
@@ -1548,6 +1830,7 @@ export default function PosPage() {
                       if (e.key === 'Enter' || e.key === 'Escape') {
                         e.preventDefault();
                         setDiscountPopover(null);
+                        focusSearch();
                       }
                     }}
                     className="flex-1 min-w-0 h-[36px] px-2.5 border border-[#ccc] rounded-[3px] text-right text-[14px] text-[#393939] focus:outline-none focus:border-[#0b87c9]"

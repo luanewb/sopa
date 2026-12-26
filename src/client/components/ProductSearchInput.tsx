@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { flushSync } from 'react-dom';
 import { Loader2, Search, X } from 'lucide-react';
 import type { ProductUnit, ProductWithUnits } from '../../shared/types';
 import { apiFetch, formatVnd } from '../lib/api';
 
+export interface ProductSearchInputHandle {
+  focus: () => void;
+  scanBarcode: (code: string) => void;
+  receiveExternalChar: (char: string) => void;
+}
+
 interface ProductSearchInputProps {
   inputRef?: RefObject<HTMLInputElement | null>;
+  handleRef?: RefObject<ProductSearchInputHandle | null>;
   localCatalog?: ProductWithUnits[];
   mode: 'pos' | 'purchase' | 'stocktake';
   placeholder?: string;
@@ -84,6 +92,7 @@ const EMPTY_CATALOG: ProductWithUnits[] = [];
 
 export default function ProductSearchInput({
   inputRef,
+  handleRef,
   localCatalog = EMPTY_CATALOG,
   mode,
   placeholder = 'Quét mã vạch, nhập 6 số cuối hoặc tên sản phẩm...',
@@ -110,8 +119,10 @@ export default function ProductSearchInput({
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const committedRef = useRef(false);
+  const skipNextQueryEffectRef = useRef(false);
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const handleEnterSubmitRef = useRef<(overrideQuery?: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
     if (autoFocus) {
@@ -121,6 +132,10 @@ export default function ProductSearchInput({
   }, [autoFocus, activeInputRef]);
 
   useEffect(() => {
+    if (skipNextQueryEffectRef.current) {
+      skipNextQueryEffectRef.current = false;
+      return;
+    }
     const trimmed = query.trim();
     if (!trimmed) {
       abortRef.current?.abort();
@@ -194,6 +209,7 @@ export default function ProductSearchInput({
   function commitSelection(product: ProductWithUnits, unit: ProductUnit, matchedBarcode: string | null) {
     if (committedRef.current) return;
     committedRef.current = true;
+    skipNextQueryEffectRef.current = false;
     abortRef.current?.abort();
     reqIdRef.current++;
     onSelectRef.current(product, unit, matchedBarcode);
@@ -208,6 +224,7 @@ export default function ProductSearchInput({
 
   function clearSearch() {
     committedRef.current = false;
+    skipNextQueryEffectRef.current = false;
     abortRef.current?.abort();
     reqIdRef.current++;
     setQuery('');
@@ -219,16 +236,16 @@ export default function ProductSearchInput({
     activeInputRef.current?.focus();
   }
 
-  async function handleEnterSubmit() {
+  async function handleEnterSubmit(overrideQuery?: string) {
     if (committedRef.current) return;
-    const q = query.trim();
+    const q = (overrideQuery ?? query).trim();
     if (!q) return;
 
     abortRef.current?.abort();
     const enterReqId = ++reqIdRef.current;
 
     // 1. Exact barcode match in localCatalog or current results
-    const pool = [...results, ...localCatalog];
+    const pool = overrideQuery ? localCatalog : [...results, ...localCatalog];
     for (const p of pool) {
       const exactUnit = p.units.find((u) => u.barcode === q);
       if (exactUnit) {
@@ -250,7 +267,7 @@ export default function ProductSearchInput({
     }
 
     // 3. If dropdown already has loaded results, pick active/only row
-    if (!loading && results.length > 0 && (results.length === 1 || open)) {
+    if (!overrideQuery && !loading && results.length > 0 && (results.length === 1 || open)) {
       const picked = results[Math.min(activeIndex, results.length - 1)] ?? results[0];
       const unit = resolvePreferredUnit(picked, q);
       if (unit) {
@@ -297,6 +314,54 @@ export default function ProductSearchInput({
     }
   }
 
+  handleEnterSubmitRef.current = handleEnterSubmit;
+
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      focus: () => {
+        activeInputRef.current?.focus();
+      },
+      scanBarcode: (code: string) => {
+        const trimmed = code.trim();
+        if (!trimmed) {
+          activeInputRef.current?.focus();
+          return;
+        }
+        skipNextQueryEffectRef.current = true;
+        committedRef.current = false;
+        abortRef.current?.abort();
+        reqIdRef.current++;
+        setQuery(trimmed);
+        setResults([]);
+        setSearchError('');
+        setOpen(false);
+        setActiveIndex(0);
+        activeInputRef.current?.focus();
+        void handleEnterSubmitRef.current(trimmed);
+      },
+      receiveExternalChar: (char: string) => {
+        flushSync(() => {
+          skipNextQueryEffectRef.current = false;
+          committedRef.current = false;
+          setQuery((prev) => prev + char);
+          setOpen(true);
+        });
+        const el = activeInputRef.current;
+        if (el) {
+          el.focus();
+          try {
+            const len = el.value.length;
+            el.setSelectionRange(len, len);
+          } catch {
+            // ignore selection errors
+          }
+        }
+      },
+    }),
+    [activeInputRef]
+  );
+
   return (
     <div className="relative w-full">
       <div className="flex items-center gap-2">
@@ -313,6 +378,7 @@ export default function ProductSearchInput({
             }}
             onBlur={() => setTimeout(() => setOpen(false), 180)}
             onChange={(e) => {
+              skipNextQueryEffectRef.current = false;
               committedRef.current = false;
               setQuery(e.target.value);
               setOpen(true);
