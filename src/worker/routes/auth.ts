@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AuthUser, StoreSettings } from '../../shared/types';
 import { hashPassword, verifyPassword } from '../lib/crypto';
+import { sanitizeEinvoiceConfigForClient } from '../lib/einvoice';
 import {
   createSession,
   destroySession,
@@ -44,7 +45,10 @@ async function getStoreForRole(db: D1Database, role: string): Promise<StoreSetti
     const { einvoice_config_json: _hidden, ...safe } = row;
     return safe;
   }
-  return row;
+  return {
+    ...row,
+    einvoice_config_json: sanitizeEinvoiceConfigForClient(row.einvoice_config_json),
+  };
 }
 
 authRoutes.get('/status', async (c) => {

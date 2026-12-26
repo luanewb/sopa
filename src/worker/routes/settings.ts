@@ -3,6 +3,11 @@ import { z } from 'zod';
 import type { AuditLog, StoreSettings } from '../../shared/types';
 import { logAudit } from '../lib/audit';
 import { getVietnamDayRangeUtc } from '../lib/dates';
+import {
+  mergeEinvoiceConfigPasswords,
+  parseEinvoiceConfig,
+  sanitizeEinvoiceConfigForClient,
+} from '../lib/einvoice';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
 const settingsRoutes = new Hono<AppEnv>();
@@ -27,7 +32,7 @@ const updateSettingsSchema = z.object({
   points_earn_rate: z.coerce.number().int().min(1000).max(10000000).default(10000),
   points_redeem_value: z.coerce.number().int().min(0).max(1000000).default(1000),
   einvoice_provider: z.string().trim().max(40).default(''),
-  einvoice_config_json: z.string().max(8000).optional(),
+  einvoice_config_json: z.string().max(24000).optional(),
   sales_config_json: z.string().max(8000).optional(),
   print_templates_json: z.string().max(40000).optional(),
 });
@@ -42,7 +47,12 @@ settingsRoutes.get('/', requireAuth, async (c) => {
     const { einvoice_config_json: _hidden, ...safe } = row;
     return c.json({ store: safe });
   }
-  return c.json({ store: row });
+  return c.json({
+    store: {
+      ...row,
+      einvoice_config_json: sanitizeEinvoiceConfigForClient(row.einvoice_config_json),
+    },
+  });
 });
 
 settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
@@ -76,13 +86,20 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
   }>();
 
   let einvoiceConfigJson = existing?.einvoice_config_json ?? '{}';
+  let syncedEinvoiceProvider = data.einvoice_provider;
+  let parsedEinvoiceForSync: ReturnType<typeof parseEinvoiceConfig> | null = null;
   if (data.einvoice_config_json !== undefined) {
     try {
       const parsedJson = JSON.parse(data.einvoice_config_json);
       if (typeof parsedJson !== 'object' || parsedJson === null || Array.isArray(parsedJson)) {
         return c.json({ error: 'Cấu hình HĐĐT phải là JSON object hợp lệ.' }, 400);
       }
-      einvoiceConfigJson = JSON.stringify(parsedJson);
+      einvoiceConfigJson = mergeEinvoiceConfigPasswords(
+        data.einvoice_config_json,
+        existing?.einvoice_config_json
+      );
+      parsedEinvoiceForSync = parseEinvoiceConfig(einvoiceConfigJson, data.einvoice_provider);
+      syncedEinvoiceProvider = parsedEinvoiceForSync.provider;
     } catch {
       return c.json({ error: 'Cấu hình HĐĐT không đúng định dạng JSON.' }, 400);
     }
@@ -98,6 +115,19 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
       salesConfigJson = JSON.stringify(parsedJson);
     } catch {
       return c.json({ error: 'Cấu hình bán hàng không đúng định dạng JSON.' }, 400);
+    }
+  }
+
+  // Keep non-sensitive e-invoice flags mirrored inside sales_config_json so POS cashiers can read them
+  if (parsedEinvoiceForSync) {
+    try {
+      const salesObj = JSON.parse(salesConfigJson) as Record<string, unknown>;
+      salesObj.einvoice_enabled = parsedEinvoiceForSync.enabled;
+      salesObj.issue_einvoice_on_pos = parsedEinvoiceForSync.issue_on_pos;
+      salesObj.default_vat_rate = parsedEinvoiceForSync.vat_rate;
+      salesConfigJson = JSON.stringify(salesObj);
+    } catch {
+      // ignore
     }
   }
 
@@ -161,7 +191,7 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
       data.bank_owner,
       data.points_earn_rate,
       data.points_redeem_value,
-      data.einvoice_provider,
+      syncedEinvoiceProvider,
       einvoiceConfigJson,
       salesConfigJson,
       printTemplatesJson,
@@ -172,7 +202,15 @@ settingsRoutes.put('/', requireAuth, requireRole('admin'), async (c) => {
   await logAudit(c.env.DB, user, 'Thiết lập', 'Cập nhật', `Cập nhật cấu hình cửa hàng ${data.store_name}`);
 
   const updated = await c.env.DB.prepare('SELECT * FROM store_settings WHERE id = 1').first<StoreSettings>();
-  return c.json({ store: updated, message: 'Đã lưu cài đặt cửa hàng.' });
+  return c.json({
+    store: updated
+      ? {
+          ...updated,
+          einvoice_config_json: sanitizeEinvoiceConfigForClient(updated.einvoice_config_json),
+        }
+      : updated,
+    message: 'Đã lưu cài đặt cửa hàng.',
+  });
 });
 
 settingsRoutes.get('/audit-logs', requireAuth, requireRole('admin'), async (c) => {

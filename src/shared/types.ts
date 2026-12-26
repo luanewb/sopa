@@ -41,6 +41,37 @@ export interface StoreSettings {
   updated_at: string;
 }
 
+export type EinvoiceProvider = 'viettel' | 'misa';
+export type EinvoiceInvoiceType = 'pos' | 'normal';
+export type EinvoicePriceMode = 'before_discount' | 'after_discount';
+
+export interface EinvoiceStoreSetup {
+  id: string;
+  provider: EinvoiceProvider;
+  tax_code: string;
+  username: string;
+  password?: string;
+  has_password?: boolean;
+  template_name: string;
+  symbol: string;
+  invoice_type: EinvoiceInvoiceType;
+  price_mode: EinvoicePriceMode;
+  currency: string;
+  qty_decimals: number;
+  price_decimals: number;
+  amount_decimals: number;
+  store_code: string;
+  store_name: string;
+}
+
+export interface EinvoiceConfig {
+  enabled: boolean;
+  provider: EinvoiceProvider;
+  issue_on_pos: boolean;
+  vat_rate: number;
+  setups: EinvoiceStoreSetup[];
+}
+
 export interface SalesConfig {
   allow_return: boolean;
   return_days: number;
@@ -56,6 +87,7 @@ export interface SalesConfig {
   show_total_stock: boolean;
   print_recipe_components: boolean;
   eod_report_scope: 'off' | 'by_staff' | 'hide';
+  einvoice_enabled?: boolean;
   issue_einvoice_on_pos?: boolean;
   default_vat_rate?: number;
   einvoice_symbols?: {

@@ -30,6 +30,7 @@ import type {
   ProductUnit,
   ProductWithUnits,
   Promotion,
+  SalesConfig,
   ShiftLiveSummary,
 } from '../../shared/types';
 import { useAuth } from '../context/AuthContext';
@@ -137,6 +138,17 @@ export default function PosPage() {
   const vatIncluded = (store?.vat_included_in_price ?? 1) === 1;
   const pointsRedeemValue = store?.points_redeem_value ?? 1000;
   const pointsEarnRate = store?.points_earn_rate ?? 10000;
+  const posEinvoiceEnabled = useMemo(() => {
+    try {
+      const cfg = store?.sales_config_json
+        ? (JSON.parse(store.sales_config_json) as Partial<SalesConfig>)
+        : {};
+      return Boolean(cfg.einvoice_enabled && cfg.issue_einvoice_on_pos);
+    } catch {
+      return false;
+    }
+  }, [store?.sales_config_json]);
+  const [issueEinvoiceOnCheckout, setIssueEinvoiceOnCheckout] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const customerInputRef = useRef<HTMLInputElement>(null);
@@ -407,9 +419,27 @@ export default function PosPage() {
             workflow_status: isOnline ? 'ordered' : 'completed',
           }),
         });
-        flash('ok', res.message);
+        let finalOrder = res.order;
+        let finalMsg = res.message;
+        if (!isOnline && posEinvoiceEnabled && issueEinvoiceOnCheckout) {
+          try {
+            const einvRes = await apiFetch<{ order: OrderDetail; message: string }>(
+              `/api/orders/${res.order.id}/einvoice`,
+              { method: 'POST' }
+            );
+            finalOrder = einvRes.order;
+            finalMsg = `${res.message} ${einvRes.message}`;
+            flash('ok', finalMsg);
+          } catch (einvErr) {
+            const einvMsg = einvErr instanceof ApiError ? einvErr.message : 'Chưa thể phát hành HĐĐT.';
+            flash('err', `Đã lưu đơn ${res.order.order_code}, nhưng lỗi HĐĐT: ${einvMsg}`);
+          }
+          setIssueEinvoiceOnCheckout(false);
+        } else {
+          flash('ok', finalMsg);
+        }
         if (mode === 'print') {
-          setReceiptOrder(res.order);
+          setReceiptOrder(finalOrder);
         }
         // Reset current tab
         setTabs((prev) =>
@@ -426,7 +456,7 @@ export default function PosPage() {
         setSubmitting(false);
       }
     },
-    [activeTab, flash, loadCatalog, loadShift, totals.payable]
+    [activeTab, flash, issueEinvoiceOnCheckout, loadCatalog, loadShift, posEinvoiceEnabled, totals.payable]
   );
 
   // Keyboard Shortcuts F2 / F4 / F7 / F8 / F9 / F10 / Ctrl+F9
@@ -1203,6 +1233,18 @@ export default function PosPage() {
                 )}
               </div>
             </div>
+
+            {posEinvoiceEnabled && (
+              <label className="flex items-center gap-1.5 text-[12.5px] text-[#2b7dbc] font-medium mt-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={issueEinvoiceOnCheckout}
+                  onChange={(e) => setIssueEinvoiceOnCheckout(e.target.checked)}
+                  className="accent-[#0b87c9]"
+                />
+                Phát hành hóa đơn điện tử sau khi thanh toán
+              </label>
+            )}
 
             {/* 4 Exact Suno Action Buttons */}
             <div className="grid grid-cols-12 gap-1.5 mt-2">
