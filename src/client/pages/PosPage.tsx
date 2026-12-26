@@ -20,6 +20,7 @@ import {
   ChevronRight,
   ChevronsRight,
   X,
+  Bookmark,
 } from 'lucide-react';
 import type {
   Category,
@@ -43,8 +44,38 @@ interface CartItem {
   product: ProductWithUnits;
   unit: ProductUnit;
   quantity: number;
+  original_price: number;
   unit_price: number;
+  discount_mode: 'vnd' | 'percent';
+  discount_value: number;
   discount_amount: number;
+}
+
+interface DiscountPopoverState {
+  itemKey: string;
+  top: number;
+  left: number;
+  arrowLeft: number;
+  placedAbove: boolean;
+}
+
+function getPerUnitDiscount(item: CartItem): number {
+  if (item.discount_value <= 0) return 0;
+  if (item.discount_mode === 'percent') {
+    return Math.round((item.unit_price * Math.min(100, Math.max(0, item.discount_value))) / 100);
+  }
+  return Math.min(item.unit_price, Math.max(0, Math.round(item.discount_value)));
+}
+
+function getEffectiveUnitPrice(item: CartItem): number {
+  return Math.max(0, item.unit_price - getPerUnitDiscount(item));
+}
+
+function getLineDiscountAmount(item: CartItem): number {
+  return Math.min(
+    Math.round(item.unit_price * item.quantity),
+    Math.round(getPerUnitDiscount(item) * item.quantity)
+  );
 }
 
 interface OrderTab {
@@ -144,7 +175,27 @@ export default function PosPage() {
   const [showNoteInput, setShowNoteInput] = useState(false);
   const [showSplitPay, setShowSplitPay] = useState(false);
   const [showPromoPop, setShowPromoPop] = useState(false);
+  const [discountPopover, setDiscountPopover] = useState<DiscountPopoverState | null>(null);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setDiscountPopover(null);
+  }, [activeTabId]);
+
+  const openItemDiscountPopover = useCallback((itemKey: string, anchorEl: HTMLElement) => {
+    setDiscountPopover((prev) => {
+      if (prev?.itemKey === itemKey) return null;
+      const rect = anchorEl.getBoundingClientRect();
+      const popoverWidth = 312;
+      const estimatedHeight = 225;
+      const left = Math.max(8, Math.min(rect.left + rect.width / 2 - popoverWidth / 2, window.innerWidth - popoverWidth - 8));
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const placedAbove = spaceBelow < estimatedHeight + 16 && rect.top > estimatedHeight + 16;
+      const top = placedAbove ? Math.max(8, rect.top - estimatedHeight - 10) : rect.bottom + 10;
+      const arrowLeft = Math.max(20, Math.min(popoverWidth - 24, rect.left + rect.width / 2 - left));
+      return { itemKey, top, left, arrowLeft, placedAbove };
+    });
+  }, []);
 
   // Customer search
   const [customerQuery, setCustomerQuery] = useState('');
@@ -240,7 +291,7 @@ export default function PosPage() {
   const totals = useMemo(() => {
     const items = activeTab?.items ?? [];
     const subtotal = items.reduce(
-      (s, it) => s + Math.max(0, Math.round(it.unit_price * it.quantity) - it.discount_amount),
+      (s, it) => s + Math.max(0, Math.round(it.unit_price * it.quantity) - getLineDiscountAmount(it)),
       0
     );
     const orderDiscount = Math.min(subtotal, activeTab?.orderDiscount ?? 0);
@@ -252,7 +303,7 @@ export default function PosPage() {
     let vat = 0;
     for (const it of items) {
       if (it.product.vat_rate <= 0) continue;
-      const lineNet = Math.max(0, Math.round(it.unit_price * it.quantity) - it.discount_amount) * ratio;
+      const lineNet = Math.max(0, Math.round(it.unit_price * it.quantity) - getLineDiscountAmount(it)) * ratio;
       vat += vatIncluded
         ? Math.round(lineNet - lineNet / (1 + it.product.vat_rate / 100))
         : Math.round((lineNet * it.product.vat_rate) / 100);
@@ -300,7 +351,10 @@ export default function PosPage() {
               product,
               unit,
               quantity: 1,
+              original_price: unit.sell_price,
               unit_price: unit.sell_price,
+              discount_mode: 'vnd',
+              discount_value: 0,
               discount_amount: 0,
             },
           ],
@@ -341,7 +395,7 @@ export default function PosPage() {
               unit_id: it.unit.id,
               quantity: it.quantity,
               unit_price: it.unit_price,
-              discount_amount: it.discount_amount,
+              discount_amount: getLineDiscountAmount(it),
             })),
             discount_amount: activeTab.orderDiscount,
             points_used: activeTab.pointsUsed,
@@ -401,6 +455,8 @@ export default function PosPage() {
       } else if (e.key === 'F10') {
         e.preventDefault();
         void handleCheckout('print');
+      } else if (e.key === 'Escape') {
+        setDiscountPopover(null);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -496,6 +552,7 @@ export default function PosPage() {
               inputRef={searchInputRef}
               mode="pos"
               autoFocus
+              autoSelectSingle
               onSelect={(prod, unit) => addProductToCart(prod, unit)}
               placeholder="Nhập mã barcode hoặc tên hàng hóa (F2)"
               inputClassName="w-full pl-9 pr-14 h-[32px] py-1 rounded-[3px] border border-white/80 bg-white text-[13px] text-[#393939] placeholder:text-[#999999] caret-[#393939] focus:outline-none focus:ring-2 focus:ring-[#ffb752]/60"
@@ -612,8 +669,8 @@ export default function PosPage() {
         {/* LEFT COLUMN: Multi-bill Tabs + Cart Table + Pinned Checkout Box */}
         <div className="w-full lg:w-[44%] xl:w-[42%] flex flex-col bg-white border-r border-[#ccc] min-h-0">
           {/* Bill Tabs Bar */}
-          <div className="flex items-center justify-between bg-[#e9e9e9] border-b border-[#ccc] px-1 pt-1 shrink-0">
-            <div className="flex items-center gap-0.5 overflow-x-auto">
+          <div className="flex items-end justify-between bg-white border-b border-[#d5d5d5] px-2 pt-2 shrink-0">
+            <div className="flex items-end overflow-x-auto">
               {tabs.map((tab) => {
                 const isActive = tab.id === activeTab?.id;
                 return (
@@ -621,36 +678,41 @@ export default function PosPage() {
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTabId(tab.id)}
-                    className={`px-3 py-1.5 text-[12.5px] rounded-t-[2px] border border-b-0 cursor-pointer whitespace-nowrap ${
+                    className={`min-w-[84px] h-[42px] px-4 text-[15px] flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap border border-[#d5d5d5] transition-colors ${
                       isActive
-                        ? 'bg-white text-[#576373] font-bold border-[#ccc] border-t-2 border-t-[#0b87c9] -mb-px'
-                        : 'bg-[#f4f4f4] text-[#888] border-transparent hover:bg-white/70'
+                        ? 'bg-white text-[#393939] font-semibold border-t-[3px] border-t-[#0b87c9] border-b-white rounded-t-[2px] -mb-px z-10'
+                        : 'bg-[#f9f9f9] text-[#555] font-normal hover:bg-white border-b-0 -ml-px first:ml-0'
                     }`}
                   >
-                    {tab.label}
+                    {isActive && (
+                      <Bookmark className="w-4 h-4 text-[#f89406] fill-[#f89406] shrink-0" />
+                    )}
+                    <span>{tab.label}</span>
                     {tab.items.length > 0 && (
-                      <span className="ml-1 text-[11px] text-[#0b87c9]">({tab.items.length})</span>
+                      <span className="text-[12px] text-[#0b87c9] font-semibold">
+                        ({tab.items.length})
+                      </span>
                     )}
                   </button>
                 );
               })}
             </div>
-            <div className="flex items-center gap-1 pb-1 shrink-0">
+            <div className="flex items-center gap-1.5 pb-1.5 shrink-0 pl-2">
               <button
                 type="button"
                 onClick={removeCurrentTab}
                 title="Đóng tab hiện tại"
-                className="w-[26px] h-[26px] bg-[#cccccc] hover:bg-[#b5b5b5] text-white font-bold rounded-[2px] flex items-center justify-center cursor-pointer"
+                className="w-[34px] h-[34px] bg-[#c5c5c5] hover:bg-[#b0b0b0] text-white font-bold rounded-[3px] flex items-center justify-center cursor-pointer"
               >
-                <Minus className="w-3.5 h-3.5" />
+                <Minus className="w-4 h-4" />
               </button>
               <button
                 type="button"
                 onClick={addNewTab}
                 title="Thêm hóa đơn mới"
-                className="w-[26px] h-[26px] bg-[#ffb752] hover:bg-[#e59729] text-white font-bold rounded-[2px] flex items-center justify-center cursor-pointer"
+                className="w-[34px] h-[34px] bg-[#ffb752] hover:bg-[#e59729] text-white font-bold rounded-[3px] flex items-center justify-center cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" />
               </button>
             </div>
           </div>
@@ -662,9 +724,9 @@ export default function PosPage() {
                 <tr>
                   <th>Hàng hóa</th>
                   <th className="w-[68px] text-center">SL</th>
-                  <th className="w-[88px] text-right">Đơn giá</th>
-                  <th className="w-[92px] text-right">Thành tiền</th>
-                  <th className="w-[32px]" />
+                  <th className="w-[125px] text-right">Đơn giá</th>
+                  <th className="w-[96px] text-right">Thành tiền</th>
+                  <th className="w-[42px]" />
                 </tr>
               </thead>
               <tbody>
@@ -676,12 +738,23 @@ export default function PosPage() {
                   </tr>
                 ) : (
                   activeTab!.items.map((it) => {
+                    const perUnitDisc = getPerUnitDiscount(it);
+                    const effectivePrice = getEffectiveUnitPrice(it);
+                    const lineDiscount = getLineDiscountAmount(it);
                     const lineTotal = Math.max(
                       0,
-                      Math.round(it.unit_price * it.quantity) - it.discount_amount
+                      Math.round(it.unit_price * it.quantity) - lineDiscount
                     );
+                    const isPopoverOpen = discountPopover?.itemKey === it.key;
                     return (
-                      <tr key={it.key}>
+                      <tr
+                        key={it.key}
+                        className={
+                          isPopoverOpen
+                            ? 'bg-[#fef9c3]'
+                            : 'bg-[#fefce8]/60 hover:bg-[#fef9c3]/70'
+                        }
+                      >
                         <td>
                           <div className="font-semibold text-[#333] leading-tight">
                             {it.product.name}
@@ -698,7 +771,15 @@ export default function PosPage() {
                                     ...t,
                                     items: t.items.map((x) =>
                                       x.key === it.key
-                                        ? { ...x, unit: nextU, unit_price: nextU.sell_price }
+                                        ? {
+                                            ...x,
+                                            unit: nextU,
+                                            original_price: nextU.sell_price,
+                                            unit_price: nextU.sell_price,
+                                            discount_mode: 'vnd',
+                                            discount_value: 0,
+                                            discount_amount: 0,
+                                          }
                                         : x
                                     ),
                                   }));
@@ -731,37 +812,52 @@ export default function PosPage() {
                                 ),
                               }));
                             }}
-                            className="w-[56px] h-[26px] border border-[#d5d5d5] rounded-[2px] text-center text-[12.5px] px-1"
+                            className="w-[56px] h-[26px] border border-[#d5d5d5] rounded-[2px] bg-white text-center text-[12.5px] px-1"
                           />
                         </td>
                         <td className="text-right">
-                          <input
-                            type="number"
-                            min={0}
-                            value={it.unit_price}
-                            onChange={(e) => {
-                              const val = Math.max(0, Number(e.target.value) || 0);
-                              patchActive((t) => ({
-                                ...t,
-                                items: t.items.map((x) =>
-                                  x.key === it.key ? { ...x, unit_price: val } : x
-                                ),
-                              }));
-                            }}
-                            className="w-[78px] h-[26px] border border-[#d5d5d5] rounded-[2px] text-right text-[12.5px] px-1"
-                          />
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => openItemDiscountPopover(it.key, e.currentTarget)}
+                              className="text-right cursor-pointer bg-transparent border-0 p-0 leading-tight"
+                              title="Chỉnh giá / Giảm giá"
+                            >
+                              <div className="text-[13px] font-medium text-[#333] hover:text-[#0b87c9]">
+                                {formatMoney(effectivePrice)}
+                              </div>
+                              {perUnitDisc > 0 && (
+                                <div className="text-[11px] text-[#999] line-through">
+                                  {formatMoney(it.unit_price)}
+                                </div>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => openItemDiscountPopover(it.key, e.currentTarget)}
+                              className={`w-[30px] h-[30px] rounded-[3px] text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                                perUnitDisc > 0
+                                  ? 'bg-[#0b87c9] hover:bg-[#086fa6]'
+                                  : 'bg-[#6fb3e0] hover:bg-[#4f99c6]'
+                              }`}
+                              title="Giảm giá sản phẩm"
+                            >
+                              <Gift className="w-4 h-4" />
+                            </button>
+                          </div>
                         </td>
                         <td className="text-right font-bold">{formatMoney(lineTotal)}</td>
                         <td className="text-center">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setDiscountPopover((prev) => (prev?.itemKey === it.key ? null : prev));
                               patchActive((t) => ({
                                 ...t,
                                 items: t.items.filter((x) => x.key !== it.key),
-                              }))
-                            }
-                            className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
+                              }));
+                            }}
+                            className="w-[28px] h-[28px] rounded-[3px] bg-[#d15b47] hover:bg-[#b74635] text-white inline-flex items-center justify-center cursor-pointer transition-colors"
                             title="Xóa dòng"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1303,6 +1399,191 @@ export default function PosPage() {
           </div>
         </div>
       </div>
+
+      {/* Floating Suno-style Item Discount Popover */}
+      {(() => {
+        if (!discountPopover) return null;
+        const popoverItem = activeTab?.items.find((it) => it.key === discountPopover.itemKey);
+        if (!popoverItem) return null;
+        const effectivePrice = getEffectiveUnitPrice(popoverItem);
+        const perUnitDisc = getPerUnitDiscount(popoverItem);
+        const isPercent = popoverItem.discount_mode === 'percent';
+
+        const updateItem = (fn: (x: CartItem) => CartItem) => {
+          patchActive((t) => ({
+            ...t,
+            items: t.items.map((x) => {
+              if (x.key !== popoverItem.key) return x;
+              const next = fn(x);
+              return { ...next, discount_amount: getLineDiscountAmount(next) };
+            }),
+          }));
+        };
+
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-40"
+              onClick={() => setDiscountPopover(null)}
+            />
+            <div
+              style={{ top: discountPopover.top, left: discountPopover.left }}
+              className="fixed z-50 w-[312px] bg-white rounded-[4px] shadow-2xl border border-[#d5d5d5]"
+            >
+              {!discountPopover.placedAbove && (
+                <div
+                  style={{ left: discountPopover.arrowLeft - 8 }}
+                  className="absolute -top-[8px] w-0 h-0 border-l-[8px] border-l-transparent border-r-[8px] border-r-transparent border-b-[8px] border-b-[#0b87c9]"
+                />
+              )}
+              <div className="bg-[#0b87c9] text-white h-[40px] rounded-t-[4px] flex items-center justify-center relative px-3">
+                <span className="text-[16px] font-semibold">Giảm giá</span>
+                <button
+                  type="button"
+                  onClick={() => setDiscountPopover(null)}
+                  className="absolute right-2 w-[26px] h-[26px] rounded-[3px] bg-[#0a77b3] hover:bg-[#086294] border border-white/25 text-white flex items-center justify-center cursor-pointer"
+                  title="Đóng"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-4 space-y-3 text-[13.5px] text-[#555]">
+                <div className="flex items-center gap-3">
+                  <label className="w-[72px] shrink-0 text-[#666]">Giá mới</label>
+                  <input
+                    type="number"
+                    min={0}
+                    autoFocus
+                    value={effectivePrice}
+                    onChange={(e) => {
+                      const nextPrice = Math.max(0, Math.round(Number(e.target.value) || 0));
+                      updateItem((x) => {
+                        if (nextPrice <= x.original_price) {
+                          return {
+                            ...x,
+                            unit_price: x.original_price,
+                            discount_mode: 'vnd',
+                            discount_value: x.original_price - nextPrice,
+                          };
+                        }
+                        return {
+                          ...x,
+                          unit_price: nextPrice,
+                          discount_mode: 'vnd',
+                          discount_value: 0,
+                        };
+                      });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === 'Escape') {
+                        e.preventDefault();
+                        setDiscountPopover(null);
+                      }
+                    }}
+                    className="flex-1 h-[36px] px-2.5 border border-[#ccc] rounded-[3px] text-right text-[14px] text-[#393939] focus:outline-none focus:border-[#0b87c9]"
+                  />
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <label className="w-[72px] shrink-0 text-[#666]">Giảm giá</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={isPercent ? 100 : popoverItem.unit_price}
+                    step="any"
+                    value={popoverItem.discount_value}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value) || 0;
+                      updateItem((x) => ({
+                        ...x,
+                        discount_value:
+                          x.discount_mode === 'percent'
+                            ? Math.min(100, Math.max(0, raw))
+                            : Math.min(x.unit_price, Math.max(0, Math.round(raw))),
+                      }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === 'Escape') {
+                        e.preventDefault();
+                        setDiscountPopover(null);
+                      }
+                    }}
+                    className="flex-1 min-w-0 h-[36px] px-2.5 border border-[#ccc] rounded-[3px] text-right text-[14px] text-[#393939] focus:outline-none focus:border-[#0b87c9]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateItem((x) => {
+                        const currentDisc = getPerUnitDiscount(x);
+                        if (x.discount_mode === 'vnd') {
+                          const pct =
+                            x.unit_price > 0
+                              ? Math.min(100, Number(((currentDisc / x.unit_price) * 100).toFixed(2)))
+                              : 0;
+                          return { ...x, discount_mode: 'percent', discount_value: pct };
+                        }
+                        return { ...x, discount_mode: 'vnd', discount_value: currentDisc };
+                      });
+                    }}
+                    title="Chuyển đổi VNĐ / %"
+                    className={`relative w-[68px] h-[30px] rounded-full shrink-0 cursor-pointer transition-colors flex items-center text-white text-[11px] font-bold select-none ${
+                      isPercent ? 'bg-[#0b87c9]' : 'bg-[#8b9aa3]'
+                    }`}
+                  >
+                    {isPercent ? (
+                      <>
+                        <span className="pl-3.5">%</span>
+                        <span className="absolute right-[3px] w-[24px] h-[24px] rounded-full bg-white shadow-sm flex items-center justify-center text-[#0b87c9] text-[9px] font-bold">
+                          III
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="absolute left-[3px] w-[24px] h-[24px] rounded-full bg-white shadow-sm flex items-center justify-center text-[#8b9aa3] text-[9px] font-bold">
+                          III
+                        </span>
+                        <span className="ml-auto pr-2.5">VNĐ</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  {[5, 10, 15].map((pct) => {
+                    const activePct = isPercent && popoverItem.discount_value === pct;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          updateItem((x) => ({
+                            ...x,
+                            discount_mode: 'percent',
+                            discount_value: pct,
+                          }));
+                        }}
+                        className={`w-[56px] h-[42px] rounded-[3px] text-white font-semibold text-[14px] cursor-pointer transition-colors ${
+                          activePct
+                            ? 'bg-[#0b87c9] hover:bg-[#086fa6]'
+                            : 'bg-[#9eaab4] hover:bg-[#7d8d9b]'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {perUnitDisc > 0 && (
+                  <div className="text-center text-[11.5px] text-[#0b87c9] font-medium">
+                    Đang giảm {formatMoney(perUnitDisc)} đ / {popoverItem.unit.unit_name}
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
+        );
+      })()}
 
       {/* Quick Create Customer Modal */}
       {showQuickCust && (

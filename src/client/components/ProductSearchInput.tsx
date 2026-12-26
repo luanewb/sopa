@@ -146,6 +146,7 @@ export default function ProductSearchInput({
 
     const currentReqId = ++reqIdRef.current;
     const timer = setTimeout(async () => {
+      if (currentReqId !== reqIdRef.current || committedRef.current) return;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -154,7 +155,7 @@ export default function ProductSearchInput({
           `/api/products?status=active&q=${encodeURIComponent(trimmed)}&limit=20&skip_count=1`,
           { signal: controller.signal }
         );
-        if (currentReqId === reqIdRef.current) {
+        if (currentReqId === reqIdRef.current && !committedRef.current) {
           if (autoSelectSingle && res.products.length === 1) {
             const only = res.products[0];
             const unit = resolvePreferredUnit(only, trimmed);
@@ -170,7 +171,7 @@ export default function ProductSearchInput({
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') return;
-        if (currentReqId === reqIdRef.current) {
+        if (currentReqId === reqIdRef.current && !committedRef.current) {
           setSearchError(
             err instanceof Error && err.message ? err.message : 'Lỗi tìm kiếm sản phẩm.'
           );
@@ -191,6 +192,7 @@ export default function ProductSearchInput({
   }, []);
 
   function commitSelection(product: ProductWithUnits, unit: ProductUnit, matchedBarcode: string | null) {
+    if (committedRef.current) return;
     committedRef.current = true;
     abortRef.current?.abort();
     reqIdRef.current++;
@@ -205,6 +207,7 @@ export default function ProductSearchInput({
   }
 
   function clearSearch() {
+    committedRef.current = false;
     abortRef.current?.abort();
     reqIdRef.current++;
     setQuery('');
@@ -221,6 +224,9 @@ export default function ProductSearchInput({
     const q = query.trim();
     if (!q) return;
 
+    abortRef.current?.abort();
+    const enterReqId = ++reqIdRef.current;
+
     // 1. Exact barcode match in localCatalog or current results
     const pool = [...results, ...localCatalog];
     for (const p of pool) {
@@ -236,6 +242,7 @@ export default function ProductSearchInput({
       const res = await apiFetch<{ product: ProductWithUnits; matched_unit: ProductUnit }>(
         `/api/products/barcode/${encodeURIComponent(q)}`
       );
+      if (committedRef.current || enterReqId !== reqIdRef.current) return;
       commitSelection(res.product, res.matched_unit, res.matched_unit.barcode ?? res.product.sku);
       return;
     } catch {
@@ -261,7 +268,7 @@ export default function ProductSearchInput({
       const res = await apiFetch<{ products: ProductWithUnits[] }>(
         `/api/products?status=active&q=${encodeURIComponent(q)}&limit=20&skip_count=1`
       );
-      if (currentReqId !== reqIdRef.current) return;
+      if (currentReqId !== reqIdRef.current || committedRef.current) return;
       setLoading(false);
       if (res.products.length === 1) {
         const only = res.products[0];
