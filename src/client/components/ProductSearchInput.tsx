@@ -333,7 +333,7 @@ export default function ProductSearchInput({
             placeholder={placeholder}
             className={
               inputClassName ??
-              `w-full ${hideSearchIcon ? 'pl-3' : 'pl-9'} pr-14 py-2.5 rounded-lg border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]`
+              `w-full ${hideSearchIcon ? 'pl-3' : 'pl-9'} pr-14 py-2.5 rounded-lg border border-slate-300 bg-white text-sm text-[#393939] placeholder:text-[#999999] caret-[#393939] focus:outline-none focus:ring-2 focus:ring-[#0088ff]/30 focus:border-[#0088ff]`
             }
           />
           <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -356,7 +356,7 @@ export default function ProductSearchInput({
       </div>
 
       {open && query.trim() && (
-        <div className="absolute left-0 right-0 top-full mt-1 bg-white rounded-xl border border-slate-200 shadow-2xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100">
+        <div className="absolute left-0 right-0 top-full mt-1 bg-white text-[#393939] rounded-xl border border-slate-200 shadow-2xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100">
           {loading && results.length === 0 ? (
             <div className="p-4 text-sm text-slate-400 text-center flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin" />

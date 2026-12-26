@@ -398,18 +398,32 @@ export default function DashboardPage() {
                     { to: '/settings', label: 'Thiết lập VietQR, HĐĐT & Mẫu in' },
                   ]
                 : []),
-            ].map((item) => (
-              <Link
-                key={item.label}
-                to={item.to}
-                className="flex items-center gap-2 text-[#428bca] hover:underline"
-              >
-                <span className="w-4 h-3 bg-[#d15b47] text-white rounded-[2px] inline-flex items-center justify-center text-[8px] font-bold shrink-0">
-                  ▶
-                </span>
-                <span>{item.label}</span>
-              </Link>
-            ))}
+            ].map((item) => {
+              const cls = 'flex items-center gap-2 text-[#428bca] hover:underline';
+              const inner = (
+                <>
+                  <span className="w-4 h-3 bg-[#d15b47] text-white rounded-[2px] inline-flex items-center justify-center text-[8px] font-bold shrink-0">
+                    ▶
+                  </span>
+                  <span>{item.label}</span>
+                </>
+              );
+              return item.to === '/pos' ? (
+                <a
+                  key={item.label}
+                  href="/pos"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={cls}
+                >
+                  {inner}
+                </a>
+              ) : (
+                <Link key={item.label} to={item.to} className={cls}>
+                  {inner}
+                </Link>
+              );
+            })}
           </div>
         </div>
 

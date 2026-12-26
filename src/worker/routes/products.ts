@@ -522,8 +522,9 @@ productsRoutes.get('/barcode/:code', requireAuth, async (c) => {
 
   const prodRow = await c.env.DB.prepare(
     `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
-            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
-            p.is_active, p.notes, p.created_at, p.updated_at,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.max_stock,
+            p.allow_negative_stock, p.show_on_pos, p.image_url, p.last_sold_at,
+            p.track_batch, p.is_active, p.notes, p.created_at, p.updated_at,
             p.stock_qty as total_stock
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id
@@ -549,8 +550,9 @@ productsRoutes.get('/:id', requireAuth, async (c) => {
 
   const prodRow = await c.env.DB.prepare(
     `SELECT p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
-            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.track_batch,
-            p.is_active, p.notes, p.created_at, p.updated_at,
+            p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.max_stock,
+            p.allow_negative_stock, p.show_on_pos, p.image_url, p.last_sold_at,
+            p.track_batch, p.is_active, p.notes, p.created_at, p.updated_at,
             p.stock_qty as total_stock
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id

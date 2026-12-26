@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Minus,
@@ -46,7 +46,6 @@ const WORKFLOW_LABELS: Record<string, { label: string; cls: string }> = {
 
 export default function OrdersPage() {
   const { store } = useAuth();
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
   const [channel, setChannel] = useState<'all' | 'pos' | 'online'>(() =>
@@ -305,7 +304,7 @@ export default function OrdersPage() {
             )}
             <button
               type="button"
-              onClick={() => navigate('/pos')}
+              onClick={() => window.open('/pos', '_blank', 'noopener,noreferrer')}
               className="suno-btn suno-btn-primary"
             >
               <Plus className="w-3.5 h-3.5" /> Tạo đơn hàng
@@ -589,14 +588,14 @@ export default function OrdersPage() {
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => navigate('/pos')}
+            onClick={() => window.open('/pos', '_blank', 'noopener,noreferrer')}
             className="suno-btn suno-btn-primary"
           >
             <ShoppingCart className="w-3.5 h-3.5" /> Đặt hàng
           </button>
           <button
             type="button"
-            onClick={() => navigate('/pos')}
+            onClick={() => window.open('/pos', '_blank', 'noopener,noreferrer')}
             className="suno-btn suno-btn-primary"
           >
             <Monitor className="w-3.5 h-3.5" /> Bán hàng

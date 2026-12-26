@@ -73,7 +73,7 @@ export default function ReceiptPrintModal({
     <div style={{ fontFamily: "'Courier New', Courier, monospace", color: '#0f172a' }}>
       <div style={{ textAlign: 'center', borderBottom: '1px dashed #64748b', paddingBottom: 8, marginBottom: 8 }}>
         <div style={{ fontWeight: 700, fontSize: compact ? 12 : 14, textTransform: 'uppercase' }}>
-          {store?.store_name ?? 'Siêu thị Mini SOPA'}
+          {store?.store_name ?? 'HÂN AN - MART'}
         </div>
         {store?.address && <div>{store.address}</div>}
         {store?.phone && <div>ĐT: {store.phone}</div>}

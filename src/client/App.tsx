@@ -10,6 +10,8 @@ import DashboardPage from './pages/DashboardPage';
 import PosPage from './pages/PosPage';
 import OrdersPage from './pages/OrdersPage';
 import ProductsPage from './pages/ProductsPage';
+import ProductFormPage from './pages/ProductFormPage';
+import BarcodePrintPage from './pages/BarcodePrintPage';
 import CustomersPage from './pages/CustomersPage';
 import PurchasesPage from './pages/PurchasesPage';
 import InventoryPage from './pages/InventoryPage';
@@ -111,6 +113,30 @@ function AppRoutes() {
         element={
           <ProtectedRoute roles={['admin', 'warehouse']}>
             <ProductsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/products/add"
+        element={
+          <ProtectedRoute roles={['admin', 'warehouse']}>
+            <ProductFormPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/products/:id/edit"
+        element={
+          <ProtectedRoute roles={['admin', 'warehouse']}>
+            <ProductFormPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/products/print-barcode"
+        element={
+          <ProtectedRoute roles={['admin', 'warehouse']}>
+            <BarcodePrintPage />
           </ProtectedRoute>
         }
       />

@@ -495,8 +495,10 @@ export default function PosPage() {
             <ProductSearchInput
               inputRef={searchInputRef}
               mode="pos"
+              autoFocus
               onSelect={(prod, unit) => addProductToCart(prod, unit)}
               placeholder="Nhập mã barcode hoặc tên hàng hóa (F2)"
+              inputClassName="w-full pl-9 pr-14 h-[32px] py-1 rounded-[3px] border border-white/80 bg-white text-[13px] text-[#393939] placeholder:text-[#999999] caret-[#393939] focus:outline-none focus:ring-2 focus:ring-[#ffb752]/60"
             />
           </div>
 
@@ -540,7 +542,7 @@ export default function PosPage() {
           <div className="hidden lg:flex items-center gap-1.5">
             <span className="opacity-90">Cửa hàng</span>
             <span className="h-[26px] px-2 rounded-[2px] bg-white text-[#393939] inline-flex items-center font-medium text-[12px] max-w-[140px] truncate">
-              {store?.store_name ?? 'SOPA'}
+              {store?.store_name ?? 'HÂN AN - MART'}
             </span>
           </div>
 

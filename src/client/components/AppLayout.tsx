@@ -112,17 +112,16 @@ export default function AppLayout({ children }: { children: ReactNode }) {
       {/* Orange POS - Bán hàng CTA button */}
       <div className="px-3 py-2 bg-[#f2f2f2] border-b border-[#e5e5e5]">
         {canPos ? (
-          <button
-            type="button"
-            onClick={() => {
-              setSidebarOpen(false);
-              navigate('/pos');
-            }}
-            className="w-full h-[34px] rounded-[3px] bg-[#ffb752] hover:bg-[#e59729] text-white font-bold text-[13.5px] flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs"
+          <a
+            href="/pos"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => setSidebarOpen(false)}
+            className="w-full h-[34px] rounded-[3px] bg-[#ffb752] hover:bg-[#e59729] text-white font-bold text-[13.5px] flex items-center justify-center gap-2 cursor-pointer transition-colors shadow-xs no-underline"
           >
             <Monitor className="w-4 h-4" />
             <span>POS - Bán hàng</span>
-          </button>
+          </a>
         ) : (
           <div className="h-[34px] flex items-center justify-center text-[12px] text-[#707070] font-semibold">
             QUẢN LÝ KHO
@@ -206,13 +205,13 @@ export default function AppLayout({ children }: { children: ReactNode }) {
           <div className="hidden sm:flex items-center gap-1.5 text-[12.5px]">
             <span className="text-white/90">Cửa hàng</span>
             <select
-              value={store?.store_code || 'CN01'}
+              value={store?.store_code || 'HÂ'}
               onChange={() => {}}
               aria-label="Cửa hàng"
               className="h-[28px] px-2 rounded-[2px] bg-white text-[#393939] text-[12px] font-medium border-0 outline-none max-w-[165px]"
             >
-              <option value={store?.store_code || 'CN01'}>
-                {store?.store_name ?? 'Siêu thị Mini SOPA'}
+              <option value={store?.store_code || 'HÂ'}>
+                {store?.store_name ?? 'HÂN AN - MART'}
               </option>
             </select>
           </div>

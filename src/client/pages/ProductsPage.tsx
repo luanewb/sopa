@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Plus,
   Barcode,
@@ -26,13 +26,12 @@ import {
   SunoModal,
   SunoPaginationFooter,
 } from '../components/SunoUI';
-import ProductFormModal from '../components/ProductFormModal';
-import BarcodePrintModal from '../components/BarcodePrintModal';
 import CategoryManagerModal from '../components/CategoryManagerModal';
 import SapoImportModal from '../components/SapoImportModal';
 
 export default function ProductsPage() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const canEdit = user?.role === 'admin' || user?.role === 'warehouse';
 
@@ -52,8 +51,6 @@ export default function ProductsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   const [excelMenuOpen, setExcelMenuOpen] = useState(false);
-  const [editingProduct, setEditingProduct] = useState<ProductWithUnits | null | 'new'>(null);
-  const [showBarcodeModal, setShowBarcodeModal] = useState(false);
   const [showCategoryModal, setShowCategoryModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [stockCardProduct, setStockCardProduct] = useState<ProductWithUnits | null>(null);
@@ -206,7 +203,7 @@ export default function ProductsPage() {
           {canEdit && (
             <button
               type="button"
-              onClick={() => setEditingProduct('new')}
+              onClick={() => navigate('/products/add')}
               className="suno-btn suno-btn-primary"
             >
               <Plus className="w-3.5 h-3.5" /> Thêm hàng hóa
@@ -214,7 +211,9 @@ export default function ProductsPage() {
           )}
           <button
             type="button"
-            onClick={() => setShowBarcodeModal(true)}
+            onClick={() =>
+              navigate('/products/print-barcode', { state: { selectedProducts } })
+            }
             className="suno-btn suno-btn-primary"
           >
             <Barcode className="w-3.5 h-3.5" /> In mã vạch
@@ -425,7 +424,7 @@ export default function ProductsPage() {
                     <td>
                       <button
                         type="button"
-                        onClick={() => canEdit && setEditingProduct(p)}
+                        onClick={() => canEdit && navigate(`/products/${p.id}/edit`)}
                         className="text-[#428bca] hover:underline font-medium bg-transparent border-0 p-0 cursor-pointer text-left"
                       >
                         {p.name}
@@ -469,7 +468,7 @@ export default function ProductsPage() {
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setEditingProduct({ ...p, id: '', sku: '' })}
+                            onClick={() => navigate(`/products/add?copy=${p.id}`)}
                             className="text-[#428bca] hover:opacity-75 cursor-pointer"
                             title="Sao chép"
                           >
@@ -489,7 +488,7 @@ export default function ProductsPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setEditingProduct(p)}
+                            onClick={() => navigate(`/products/${p.id}/edit`)}
                             className="text-[#428bca] hover:opacity-75 cursor-pointer"
                             title="Sửa"
                           >
@@ -579,27 +578,6 @@ export default function ProductsPage() {
             </table>
           </div>
         </SunoModal>
-      )}
-
-      {editingProduct && (
-        <ProductFormModal
-          product={editingProduct === 'new' || !editingProduct.id ? null : editingProduct}
-          categories={categories}
-          onClose={() => setEditingProduct(null)}
-          onSaved={() => {
-            setEditingProduct(null);
-            void loadMeta();
-            void loadProducts();
-          }}
-        />
-      )}
-
-      {showBarcodeModal && (
-        <BarcodePrintModal
-          products={selectedProducts.length > 0 ? selectedProducts : products}
-          initialProduct={selectedProducts[0] ?? products[0] ?? null}
-          onClose={() => setShowBarcodeModal(false)}
-        />
       )}
 
       {showCategoryModal && (
