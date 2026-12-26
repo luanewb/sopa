@@ -5,13 +5,6 @@ import {
   Barcode,
   ChevronDown,
   Search,
-  Copy,
-  PauseCircle,
-  PlayCircle,
-  Edit,
-  Trash2,
-  ClipboardList,
-  ImageIcon,
   Download,
   Upload,
   FolderTree,
@@ -28,6 +21,124 @@ import {
 } from '../components/SunoUI';
 import CategoryManagerModal from '../components/CategoryManagerModal';
 import SapoImportModal from '../components/SapoImportModal';
+
+function SunoSearchPlusIcon() {
+  return (
+    <svg
+      className="w-5 h-5"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      aria-hidden="true"
+    >
+      <circle cx="10.5" cy="10.5" r="7" strokeWidth="2.3" />
+      <path d="M15.8 15.8L21 21" strokeWidth="2.6" strokeLinecap="round" />
+      <path d="M10.5 7.2v6.6M7.2 10.5h6.6" strokeWidth="2.1" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SunoCloudUploadIcon() {
+  return (
+    <svg
+      className="w-[23px] h-[23px]"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"
+      />
+    </svg>
+  );
+}
+
+function SunoCopyIcon() {
+  return (
+    <svg
+      className="w-[19px] h-[19px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 16H5.5A1.5 1.5 0 0 1 4 14.5v-11A1.5 1.5 0 0 1 5.5 2H11l3 3v2" />
+      <path d="M11 2v3h3" />
+      <path d="M9.5 7H16l4 4v8.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 19.5v-11A1.5 1.5 0 0 1 9.5 7Z" />
+      <path d="M16 7v4h4" />
+    </svg>
+  );
+}
+
+function SunoPauseIcon() {
+  return (
+    <svg
+      className="w-[18px] h-[18px]"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <rect x="5" y="4" width="5.5" height="16" rx="1" />
+      <rect x="13.5" y="4" width="5.5" height="16" rx="1" />
+    </svg>
+  );
+}
+
+function SunoPlayIcon() {
+  return (
+    <svg
+      className="w-[18px] h-[18px]"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <path d="M6 4.5v15a1 1 0 0 0 1.52.85l12-7.5a1 1 0 0 0 0-1.7l-12-7.5A1 1 0 0 0 6 4.5Z" />
+    </svg>
+  );
+}
+
+function SunoEditIcon() {
+  return (
+    <svg
+      className="w-[19px] h-[19px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6" />
+      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5Z" />
+    </svg>
+  );
+}
+
+function SunoTrashIcon() {
+  return (
+    <svg
+      className="w-[19px] h-[19px]"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 6h18" />
+      <path d="M8 6V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 4v2" />
+      <path d="M5.5 6l1 14a2 2 0 0 0 2 1.85h7a2 2 0 0 0 2-1.85l1-14" />
+      <path d="M9.5 10.5v7M12 10.5v7M14.5 10.5v7" />
+    </svg>
+  );
+}
 
 export default function ProductsPage() {
   const { user } = useAuth();
@@ -383,9 +494,9 @@ export default function ProductsPage() {
               <th className="text-right w-36">Giá bán</th>
               <th>Nhóm hàng</th>
               <th>Nhà sản xuất</th>
-              <th className="text-center w-16">Thẻ kho</th>
-              <th className="text-center w-12">Hình</th>
-              <th className="text-center w-24" />
+              <th className="text-center w-20">Thẻ kho</th>
+              <th className="text-center w-16">Hình</th>
+              <th className="text-center w-36" />
             </tr>
           </thead>
           <tbody>
@@ -450,57 +561,73 @@ export default function ProductsPage() {
                       <button
                         type="button"
                         onClick={() => void openStockCard(p)}
-                        className="text-[#428bca] hover:opacity-75 cursor-pointer"
+                        className="inline-flex items-center justify-center p-0.5 text-[#2b7dbc] hover:opacity-75 transition-opacity cursor-pointer"
                         title="Xem thẻ kho"
                       >
-                        <ClipboardList className="w-4 h-4 inline" />
+                        <SunoSearchPlusIcon />
                       </button>
                     </td>
                     <td className="text-center">
                       {p.image_url ? (
-                        <img src={p.image_url} alt="" className="w-6 h-6 object-cover rounded-[2px] inline" />
+                        <button
+                          type="button"
+                          onClick={() => canEdit && navigate(`/products/${p.id}/edit`)}
+                          className={`inline-flex items-center justify-center p-0.5 ${canEdit ? 'cursor-pointer hover:opacity-80' : 'cursor-default'}`}
+                          title={canEdit ? 'Đổi hình ảnh' : 'Hình sản phẩm'}
+                        >
+                          <img src={p.image_url} alt={p.name} className="w-7 h-7 object-cover rounded-[2px]" />
+                        </button>
+                      ) : canEdit ? (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/products/${p.id}/edit`)}
+                          className="inline-flex items-center justify-center p-0.5 text-[#2b7dbc] hover:opacity-75 transition-opacity cursor-pointer"
+                          title="Thêm hình ảnh"
+                        >
+                          <SunoCloudUploadIcon />
+                        </button>
                       ) : (
-                        <ImageIcon className="w-4 h-4 text-[#bbb] inline" />
+                        <span className="inline-flex items-center justify-center text-[#2b7dbc] opacity-70">
+                          <SunoCloudUploadIcon />
+                        </span>
                       )}
                     </td>
-                    <td className="text-center">
+                    <td className="text-center whitespace-nowrap">
                       {canEdit && (
-                        <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex items-center justify-center gap-3">
                           <button
                             type="button"
                             onClick={() => navigate(`/products/add?copy=${p.id}`)}
-                            className="text-[#428bca] hover:opacity-75 cursor-pointer"
+                            className="inline-flex items-center justify-center p-0.5 text-[#2b7dbc] hover:opacity-75 transition-opacity cursor-pointer"
                             title="Sao chép"
                           >
-                            <Copy className="w-3.5 h-3.5" />
+                            <SunoCopyIcon />
                           </button>
                           <button
                             type="button"
                             onClick={() => void toggleActive(p)}
-                            className="text-[#9585bf] hover:opacity-75 cursor-pointer"
+                            className={`inline-flex items-center justify-center p-0.5 hover:opacity-75 transition-opacity cursor-pointer ${
+                              p.is_active === 1 ? 'text-[#b04c8f]' : 'text-[#69aa46]'
+                            }`}
                             title={p.is_active === 1 ? 'Ngừng kinh doanh' : 'Kích hoạt lại'}
                           >
-                            {p.is_active === 1 ? (
-                              <PauseCircle className="w-3.5 h-3.5" />
-                            ) : (
-                              <PlayCircle className="w-3.5 h-3.5" />
-                            )}
+                            {p.is_active === 1 ? <SunoPauseIcon /> : <SunoPlayIcon />}
                           </button>
                           <button
                             type="button"
                             onClick={() => navigate(`/products/${p.id}/edit`)}
-                            className="text-[#428bca] hover:opacity-75 cursor-pointer"
+                            className="inline-flex items-center justify-center p-0.5 text-[#2b7dbc] hover:opacity-75 transition-opacity cursor-pointer"
                             title="Sửa"
                           >
-                            <Edit className="w-3.5 h-3.5" />
+                            <SunoEditIcon />
                           </button>
                           <button
                             type="button"
                             onClick={() => void handleDelete(p)}
-                            className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
+                            className="inline-flex items-center justify-center p-0.5 text-[#d9534f] hover:opacity-75 transition-opacity cursor-pointer"
                             title="Xóa"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <SunoTrashIcon />
                           </button>
                         </div>
                       )}
