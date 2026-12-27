@@ -49,10 +49,23 @@ export default function ReceiptPrintModal({
         )
       : null;
 
+  function clearPrintState() {
+    document.body.classList.remove('printing-receipt');
+    const styleEl = document.getElementById('receipt-print-page-style');
+    if (styleEl) styleEl.remove();
+  }
+
   function triggerPrint() {
+    const existing = document.getElementById('receipt-print-page-style');
+    if (existing) existing.remove();
+    const pageStyle = document.createElement('style');
+    pageStyle.id = 'receipt-print-page-style';
+    pageStyle.textContent = '@page { margin: 0; }';
+    document.head.appendChild(pageStyle);
+
     document.body.classList.add('printing-receipt');
     const cleanup = () => {
-      document.body.classList.remove('printing-receipt');
+      clearPrintState();
       window.removeEventListener('afterprint', cleanup);
     };
     window.addEventListener('afterprint', cleanup);
@@ -66,26 +79,47 @@ export default function ReceiptPrintModal({
     if (autoPrint) {
       triggerPrint();
     }
+    return () => {
+      clearPrintState();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const renderReceiptContent = (compact: boolean) => (
-    <div style={{ fontFamily: "'Courier New', Courier, monospace", color: '#0f172a' }}>
-      <div style={{ textAlign: 'center', borderBottom: '1px dashed #64748b', paddingBottom: 8, marginBottom: 8 }}>
-        <div style={{ fontWeight: 700, fontSize: compact ? 12 : 14, textTransform: 'uppercase' }}>
+    <div
+      style={{
+        fontFamily: 'Arial, Tahoma, Helvetica, sans-serif',
+        color: '#000000',
+        backgroundColor: '#ffffff',
+        fontSize: compact ? 10.5 : 12.5,
+        lineHeight: compact ? 1.35 : 1.4,
+      }}
+    >
+      <div style={{ textAlign: 'center', borderBottom: '1px dashed #000000', paddingBottom: 8, marginBottom: 8 }}>
+        <div style={{ fontWeight: 700, fontSize: compact ? 13 : 15, textTransform: 'uppercase' }}>
           {store?.store_name ?? 'HÂN AN - MART'}
         </div>
-        {store?.address && <div>{store.address}</div>}
-        {store?.phone && <div>ĐT: {store.phone}</div>}
-        {store?.tax_code && <div>MST: {store.tax_code}</div>}
+        {store?.address && <div style={{ fontSize: compact ? 10 : 11.5 }}>{store.address}</div>}
+        {store?.phone && <div style={{ fontSize: compact ? 10 : 11.5 }}>ĐT: {store.phone}</div>}
+        {store?.tax_code && <div style={{ fontSize: compact ? 10 : 11.5 }}>MST: {store.tax_code}</div>}
       </div>
 
-      <div style={{ textAlign: 'center', fontWeight: 700, margin: '6px 0', textTransform: 'uppercase' }}>
+      <div
+        style={{
+          textAlign: 'center',
+          fontWeight: 700,
+          fontSize: compact ? 12 : 14,
+          margin: '6px 0',
+          textTransform: 'uppercase',
+        }}
+      >
         {isReturn ? 'PHIẾU TRẢ HÀNG / HOÀN TIỀN' : store?.receipt_header || 'HÓA ĐƠN BÁN HÀNG'}
       </div>
 
-      <div style={{ marginBottom: 8, fontSize: compact ? 10 : 11 }}>
-        <div>Số: {order.order_code}</div>
+      <div style={{ marginBottom: 8, fontSize: compact ? 10.5 : 12 }}>
+        <div>
+          Số: <span style={{ fontWeight: 700 }}>{order.order_code}</span>
+        </div>
         <div>Ngày: {formatDateTime(order.created_at)}</div>
         <div>Thu ngân: {order.cashier_name ?? 'Nhân viên'}</div>
         {order.customer_name && (
@@ -96,24 +130,31 @@ export default function ReceiptPrintModal({
         )}
       </div>
 
-      <div style={{ borderTop: '1px dashed #64748b', borderBottom: '1px dashed #64748b', padding: '6px 0' }}>
+      <div style={{ borderTop: '1px dashed #000000', borderBottom: '1px dashed #000000', padding: '6px 0' }}>
         {order.items.map((it) => (
           <div key={it.id} style={{ marginBottom: 5 }}>
-            <div style={{ fontWeight: 600 }}>
+            <div style={{ fontWeight: 700, fontSize: compact ? 10.5 : 12.5 }}>
               {it.product_name ?? it.product_sku ?? 'Sản phẩm'}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: 6,
+                fontSize: compact ? 10 : 12,
+              }}
+            >
               <span>
                 {it.quantity} {it.unit_name} × {formatVnd(it.unit_price)}
                 {it.discount_amount > 0 ? ` (-${formatVnd(it.discount_amount)})` : ''}
               </span>
-              <span style={{ fontWeight: 600, flexShrink: 0 }}>{formatVnd(it.line_total)}</span>
+              <span style={{ fontWeight: 700, flexShrink: 0 }}>{formatVnd(it.line_total)}</span>
             </div>
           </div>
         ))}
       </div>
 
-      <div style={{ padding: '6px 0', fontSize: compact ? 10 : 11 }}>
+      <div style={{ padding: '6px 0', fontSize: compact ? 10.5 : 12, color: '#000000' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
           <span>Tạm tính:</span>
           <span>{formatVnd(order.subtotal)}</span>
@@ -131,7 +172,7 @@ export default function ReceiptPrintModal({
           </div>
         )}
         {order.vat_amount > 0 && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#000000' }}>
             <span>Thuế VAT ({vatIncluded ? 'đã gồm' : 'cộng thêm'}):</span>
             <span>{formatVnd(order.vat_amount)}</span>
           </div>
@@ -140,34 +181,34 @@ export default function ReceiptPrintModal({
           style={{
             display: 'flex',
             justifyContent: 'space-between',
-            fontWeight: 800,
-            fontSize: compact ? 12 : 14,
+            fontWeight: 700,
+            fontSize: compact ? 13 : 15,
             marginTop: 4,
-            paddingTop: 4,
-            borderTop: '1px solid #334155',
+            paddingTop: 5,
+            borderTop: '1.5px solid #000000',
           }}
         >
           <span>{isReturn ? 'HOÀN TIỀN:' : 'TỔNG CỘNG:'}</span>
           <span>{formatVnd(order.total_amount)}</span>
         </div>
 
-        <div style={{ marginTop: 6, paddingTop: 4, borderTop: '1px dashed #94a3b8' }}>
+        <div style={{ marginTop: 6, paddingTop: 5, borderTop: '1px dashed #000000' }}>
           {order.paid_cash > 0 && (
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span>Tiền mặt:</span>
-              <span>{formatVnd(order.paid_cash)}</span>
+              <span style={{ fontWeight: 600 }}>{formatVnd(order.paid_cash)}</span>
             </div>
           )}
           {order.paid_transfer > 0 && (
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span>Chuyển khoản:</span>
-              <span>{formatVnd(order.paid_transfer)}</span>
+              <span style={{ fontWeight: 600 }}>{formatVnd(order.paid_transfer)}</span>
             </div>
           )}
           {order.paid_card > 0 && (
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span>Quẹt thẻ:</span>
-              <span>{formatVnd(order.paid_card)}</span>
+              <span style={{ fontWeight: 600 }}>{formatVnd(order.paid_card)}</span>
             </div>
           )}
           {order.change_amount > 0 && (
@@ -196,19 +237,28 @@ export default function ReceiptPrintModal({
           <img
             src={qrUrl}
             alt="VietQR"
-            style={{ width: compact ? 130 : 160, height: 'auto', margin: '0 auto' }}
+            style={{
+              width: compact ? 130 : 160,
+              height: 'auto',
+              margin: '0 auto',
+              imageRendering: 'pixelated',
+            }}
           />
-          <div style={{ fontSize: 9 }}>Quét mã VietQR để chuyển khoản</div>
+          <div style={{ fontSize: compact ? 9.5 : 10.5, color: '#000000' }}>
+            Quét mã VietQR để chuyển khoản
+          </div>
         </div>
       )}
 
       <div
         style={{
           textAlign: 'center',
-          borderTop: '1px dashed #64748b',
+          borderTop: '1px dashed #000000',
           paddingTop: 6,
           marginTop: 6,
           fontStyle: 'italic',
+          fontSize: compact ? 10 : 11.5,
+          color: '#000000',
         }}
       >
         {store?.receipt_footer || 'Cảm ơn quý khách & hẹn gặp lại!'}

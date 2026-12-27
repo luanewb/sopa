@@ -1223,16 +1223,16 @@ export default function SettingsPage() {
           </div>
           <div className="lg:col-span-5">
             <div className="text-[13px] font-bold text-[#555] mb-2">Xem trước ({form.paper_size}):</div>
-            <div className="receipt-paper p-4 border border-[#ccc] text-[12px] max-w-[300px]">
+            <div className="receipt-paper p-4 border border-[#ccc] text-[12px] text-black max-w-[300px]">
               <div className="text-center font-bold text-[14px]">{form.store_name}</div>
               <div className="text-center text-[11px]">{form.address}</div>
               <div className="text-center text-[11px]">ĐT: {form.phone}</div>
-              <hr className="my-2 border-dashed border-[#666]" />
+              <hr className="my-2 border-dashed border-black" />
               <div className="text-center font-bold">{form.receipt_header}</div>
               <div className="text-[11px] mt-1">Số phiếu: HD20261225-0001</div>
-              <hr className="my-2 border-dashed border-[#666]" />
+              <hr className="my-2 border-dashed border-black" />
               <div className="flex justify-between"><span>Sản phẩm mẫu x2</span><span>50,000</span></div>
-              <hr className="my-2 border-dashed border-[#666]" />
+              <hr className="my-2 border-dashed border-black" />
               <div className="flex justify-between font-bold"><span>TỔNG CỘNG:</span><span>50,000</span></div>
               <div className="text-center text-[11px] mt-3">{form.receipt_footer}</div>
             </div>

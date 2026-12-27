@@ -465,7 +465,8 @@ body,
 
 /* Receipt preview thermal paper style */
 .receipt-paper {
-  font-family: 'Courier New', Courier, monospace;
+  font-family: Arial, Tahoma, Helvetica, sans-serif;
+  color: #000000;
   background: #fffdf7;
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.1);
 }
@@ -553,30 +554,49 @@ body,
   body.printing-receipt {
     margin: 0 !important;
     padding: 0 !important;
-    background: #fff !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-font-smoothing: none !important;
+    -moz-osx-font-smoothing: auto !important;
+    text-rendering: geometricPrecision !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   body.printing-receipt #receipt-print-root {
     display: block !important;
   }
 
+  body.printing-receipt #receipt-print-root,
+  body.printing-receipt #receipt-print-root * {
+    color: #000000 !important;
+    -webkit-font-smoothing: none !important;
+    text-shadow: none !important;
+  }
+
   .receipt-print-k80 {
-    width: 78mm;
-    padding: 2mm 3mm;
-    margin: 0;
-    font-family: 'Courier New', Courier, monospace;
-    font-size: 11px;
-    line-height: 1.35;
-    color: #000;
+    width: 72mm;
+    max-width: 100%;
+    padding: 2mm 1.5mm;
+    margin: 0 auto;
+    box-sizing: border-box;
+    font-family: Arial, Tahoma, Helvetica, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: #000000;
+    background: #ffffff;
   }
 
   .receipt-print-k58 {
-    width: 56mm;
-    padding: 1.5mm 2mm;
-    margin: 0;
-    font-family: 'Courier New', Courier, monospace;
-    font-size: 9.5px;
-    line-height: 1.3;
-    color: #000;
+    width: 48mm;
+    max-width: 100%;
+    padding: 1.5mm 1mm;
+    margin: 0 auto;
+    box-sizing: border-box;
+    font-family: Arial, Tahoma, Helvetica, sans-serif;
+    font-size: 10.5px;
+    line-height: 1.35;
+    color: #000000;
+    background: #ffffff;
   }
 }
