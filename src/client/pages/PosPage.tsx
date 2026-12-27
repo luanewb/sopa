@@ -152,6 +152,7 @@ export default function PosPage() {
   const searchHandleRef = useRef<ProductSearchInputHandle>(null);
   const customerInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
+  const cartTableRef = useRef<HTMLDivElement>(null);
 
   const qtyScanRef = useRef<{
     itemKey: string | null;
@@ -420,30 +421,39 @@ export default function PosPage() {
         const key = `${product.id}::${unit.id}`;
         const existing = tab.items.find((it) => it.key === key);
         if (existing) {
+          const updatedBase: CartItem = {
+            ...existing,
+            quantity: Number((existing.quantity + 1).toFixed(3)),
+          };
+          const updated: CartItem = {
+            ...updatedBase,
+            discount_amount: getLineDiscountAmount(updatedBase),
+          };
           return {
             ...tab,
-            items: tab.items.map((it) =>
-              it.key === key ? { ...it, quantity: Number((it.quantity + 1).toFixed(3)) } : it
-            ),
+            items: [updated, ...tab.items.filter((it) => it.key !== key)],
           };
         }
+        const newItem: CartItem = {
+          key,
+          product,
+          unit,
+          quantity: 1,
+          original_price: unit.sell_price,
+          unit_price: unit.sell_price,
+          discount_mode: 'vnd',
+          discount_value: 0,
+          discount_amount: 0,
+        };
         return {
           ...tab,
-          items: [
-            ...tab.items,
-            {
-              key,
-              product,
-              unit,
-              quantity: 1,
-              original_price: unit.sell_price,
-              unit_price: unit.sell_price,
-              discount_mode: 'vnd',
-              discount_value: 0,
-              discount_amount: 0,
-            },
-          ],
+          items: [newItem, ...tab.items],
         };
+      });
+      requestAnimationFrame(() => {
+        if (cartTableRef.current) {
+          cartTableRef.current.scrollTop = 0;
+        }
       });
       focusSearch();
     },
@@ -829,7 +839,7 @@ export default function PosPage() {
           </div>
 
           {/* Cart Table */}
-          <div className="flex-1 overflow-y-auto min-h-0">
+          <div ref={cartTableRef} className="flex-1 overflow-y-auto min-h-0">
             <table className="suno-table">
               <thead className="sticky top-0 z-10">
                 <tr>
