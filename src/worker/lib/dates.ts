@@ -25,3 +25,38 @@ export function getVietnamDayRangeUtc(dateKey: string): { startIso: string; endI
 export function compactDateKey(dateKey = getVietnamDateKey()): string {
   return dateKey.replace(/-/g, '');
 }
+
+/**
+ * Parse a date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DDTHH:mm` / `YYYY-MM-DD HH:mm[:ss]`)
+ * interpreted in Vietnam timezone (UTC+7) to a UTC ISO string.
+ * When `isEnd` is true and no seconds are provided on a datetime string,
+ * adds 60s so `created_at < endIso` includes the entire selected end minute.
+ */
+export function parseVietnamDateTimeToUtcIso(input: string, isEnd = false): string {
+  const trimmed = input.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const range = getVietnamDayRangeUtc(trimmed);
+    return isEnd ? range.endIso : range.startIso;
+  }
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const hh = Number(m[4]);
+    const mm = Number(m[5]);
+    const hasSeconds = m[6] !== undefined;
+    const ss = hasSeconds ? Number(m[6]) : 0;
+    let ms = Date.UTC(y, mo - 1, d, hh, mm, ss, 0) - VN_OFFSET_MS;
+    if (isEnd) {
+      ms += hasSeconds ? 1000 : 60_000;
+    }
+    return new Date(ms).toISOString();
+  }
+  const fallback = new Date(trimmed);
+  if (!Number.isNaN(fallback.getTime())) {
+    return fallback.toISOString();
+  }
+  const range = getVietnamDayRangeUtc(trimmed.slice(0, 10));
+  return isEnd ? range.endIso : range.startIso;
+}

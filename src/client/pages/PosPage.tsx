@@ -10,10 +10,6 @@ import {
   ChevronDown,
   ChevronUp,
   Signal,
-  UserPlus,
-  Search,
-  BarChart2,
-  RotateCcw,
   Package,
   ChevronsLeft,
   ChevronLeft,
@@ -25,7 +21,6 @@ import {
 import type {
   Category,
   Customer,
-  Order,
   OrderDetail,
   ProductUnit,
   ProductWithUnits,
@@ -35,9 +30,12 @@ import type {
 } from '../../shared/types';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
-import { formatMoney, SunoModal } from '../components/SunoUI';
+import { formatMoney } from '../components/SunoUI';
 import ReceiptPrintModal from '../components/ReceiptPrintModal';
 import ShiftModal from '../components/ShiftModal';
+import PosReportModal from '../components/PosReportModal';
+import PosReturnModal from '../components/PosReturnModal';
+import PosCreateCustomerModal from '../components/PosCreateCustomerModal';
 import ProductSearchInput, { type ProductSearchInputHandle } from '../components/ProductSearchInput';
 
 interface CartItem {
@@ -265,21 +263,15 @@ export default function PosPage() {
   const [customerResults, setCustomerResults] = useState<Customer[]>([]);
   const [showCustDropdown, setShowCustDropdown] = useState(false);
   const [showQuickCust, setShowQuickCust] = useState(false);
-  const [quickCustName, setQuickCustName] = useState('');
-  const [quickCustPhone, setQuickCustPhone] = useState('');
 
   // Promotions & Shift & EOD Report
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [currentShift, setCurrentShift] = useState<ShiftLiveSummary | null>(null);
   const [shiftModalMode, setShiftModalMode] = useState<'open' | 'close' | null>(null);
   const [reportModalOpen, setReportModalOpen] = useState(false);
-  const [todayOrders, setTodayOrders] = useState<Order[]>([]);
-  const [todaySummary, setTodaySummary] = useState({ sale_count: 0, total_sales: 0, return_count: 0, total_returns: 0 });
 
   // Return modal
   const [returnModalOpen, setReturnModalOpen] = useState(false);
-  const [returnSearch, setReturnSearch] = useState('');
-  const [returnOrders, setReturnOrders] = useState<Order[]>([]);
 
   // Feedback & receipt
   const [submitting, setSubmitting] = useState(false);
@@ -549,7 +541,7 @@ export default function PosPage() {
         searchInputRef.current?.focus();
       } else if (e.key === 'F4') {
         e.preventDefault();
-        customerInputRef.current?.focus();
+        setShowQuickCust(true);
       } else if (e.key === 'F7') {
         e.preventDefault();
         setShowPromoPop((v) => !v);
@@ -568,13 +560,16 @@ export default function PosPage() {
         e.preventDefault();
         void handleCheckout('print');
       } else if (e.key === 'Escape') {
+        if (showQuickCust || reportModalOpen || returnModalOpen || shiftModalMode || receiptOrder) {
+          return;
+        }
         setDiscountPopover(null);
         focusSearch();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [focusSearch, handleCheckout]);
+  }, [focusSearch, handleCheckout, receiptOrder, reportModalOpen, returnModalOpen, shiftModalMode, showQuickCust]);
 
   // Global barcode scanner capture when focus is not inside a text/form input
   useEffect(() => {
@@ -622,55 +617,6 @@ export default function PosPage() {
     showSplitPay,
   ]);
 
-  async function openPosReport() {
-    setReportModalOpen(true);
-    try {
-      const today = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
-      const res = await apiFetch<{
-        orders: Order[];
-        summary: { sale_count: number; total_sales: number; return_count: number; total_returns: number };
-      }>(`/api/orders?from=${today}&to=${today}&limit=50`);
-      setTodayOrders(res.orders);
-      setTodaySummary(res.summary);
-      void loadShift();
-    } catch {
-      // ignore
-    }
-  }
-
-  async function openReturnLookup() {
-    setReturnModalOpen(true);
-    try {
-      const res = await apiFetch<{ orders: Order[] }>(
-        `/api/orders?type=sale&limit=20&q=${encodeURIComponent(returnSearch.trim())}`
-      );
-      setReturnOrders(res.orders);
-    } catch {
-      // ignore
-    }
-  }
-
-  async function handleQuickAddCustomer() {
-    if (!quickCustName.trim()) {
-      flash('err', 'Nhập tên khách hàng.');
-      return;
-    }
-    try {
-      const res = await apiFetch<{ customer: Customer }>('/api/customers', {
-        method: 'POST',
-        body: JSON.stringify({ name: quickCustName.trim(), phone: quickCustPhone.trim() }),
-      });
-      patchActive((t) => ({ ...t, customer: res.customer }));
-      setShowQuickCust(false);
-      setQuickCustName('');
-      setQuickCustPhone('');
-      flash('ok', `Đã thêm khách hàng ${res.customer.name}`);
-      focusSearch();
-    } catch (err) {
-      flash('err', err instanceof ApiError ? err.message : 'Không thể thêm khách hàng.');
-    }
-  }
-
   function addNewTab() {
     const t = makeTab(`#${tabs.length + 1}`);
     setTabs((prev) => [...prev, t]);
@@ -709,49 +655,46 @@ export default function PosPage() {
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#f4f4f4] text-[13px]">
       {/* Suno POS Top Navbar (45px, #0b87c9) */}
       <header className="h-[45px] bg-[#0b87c9] text-white px-3 flex items-center justify-between gap-2 shrink-0 shadow-xs z-30">
-        <div className="flex items-center gap-3 min-w-0 flex-1">
-          <div className="w-[330px] max-w-full">
-            <ProductSearchInput
-              inputRef={searchInputRef}
-              handleRef={searchHandleRef}
-              localCatalog={catalog}
-              mode="pos"
-              autoFocus
-              autoSelectSingle
-              onSelect={(prod, unit) => addProductToCart(prod, unit)}
-              placeholder="Nhập mã barcode hoặc tên hàng hóa (F2)"
-              inputClassName="w-full pl-9 pr-14 h-[32px] py-1 rounded-[3px] border border-white/80 bg-white text-[13px] text-[#393939] placeholder:text-[#999999] caret-[#393939] focus:outline-none focus:ring-2 focus:ring-[#ffb752]/60"
-            />
-          </div>
-
-          <div className="hidden md:flex items-center gap-2.5 text-[13px] shrink-0">
-            <button
-              type="button"
-              onClick={() => void openPosReport()}
-              className="hover:underline text-white bg-transparent border-0 cursor-pointer flex items-center gap-1"
-            >
-              <BarChart2 className="w-3.5 h-3.5" />
-              Báo cáo
-            </button>
-            <span className="opacity-50">|</span>
-            <button
-              type="button"
-              onClick={() => navigate('/')}
-              className="hover:underline text-white bg-transparent border-0 cursor-pointer"
-            >
-              Quản lý
-            </button>
-            <span className="opacity-50">|</span>
-            <button
-              type="button"
-              onClick={() => void openReturnLookup()}
-              className="hover:underline text-white bg-transparent border-0 cursor-pointer flex items-center gap-1"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Nhập trả
-            </button>
-          </div>
+        <div className="w-[330px] max-w-[45%] shrink-0">
+          <ProductSearchInput
+            inputRef={searchInputRef}
+            handleRef={searchHandleRef}
+            localCatalog={catalog}
+            mode="pos"
+            autoFocus
+            autoSelectSingle
+            onSelect={(prod, unit) => addProductToCart(prod, unit)}
+            placeholder="Nhập mã barcode hoặc tên hàng hóa (F2)"
+            inputClassName="w-full pl-9 pr-14 h-[32px] py-1 rounded-[3px] border border-white/80 bg-white text-[13px] text-[#393939] placeholder:text-[#999999] caret-[#393939] focus:outline-none focus:ring-2 focus:ring-[#ffb752]/60"
+          />
         </div>
+
+        <nav className="hidden md:flex flex-1 items-center justify-center gap-2.5 text-[13px] shrink-0">
+          <button
+            type="button"
+            onClick={() => setReportModalOpen(true)}
+            className="hover:underline text-white bg-transparent border-0 cursor-pointer font-normal p-0"
+          >
+            Báo cáo
+          </button>
+          <span className="text-white/80">|</span>
+          <a
+            href="/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:underline text-white no-underline cursor-pointer font-normal"
+          >
+            Quản lý
+          </a>
+          <span className="text-white/80">|</span>
+          <button
+            type="button"
+            onClick={() => setReturnModalOpen(true)}
+            className="hover:underline text-white bg-transparent border-0 cursor-pointer font-normal p-0"
+          >
+            Nhập trả
+          </button>
+        </nav>
 
         <div className="flex items-center gap-2.5 shrink-0 text-[12.5px]">
           <span
@@ -1197,7 +1140,7 @@ export default function PosPage() {
                           setCustomerQuery(e.target.value);
                           setShowCustDropdown(true);
                         }}
-                        placeholder="Nhập tên/mã hoặc SĐT để tìm kiếm KH (F4)"
+                        placeholder="Nhập tên/mã hoặc SĐT để tìm kiếm KH"
                         className="suno-input flex-1 h-[30px] text-[12.5px]"
                       />
                       {activeTab?.customer && (
@@ -1215,32 +1158,38 @@ export default function PosPage() {
                       <button
                         type="button"
                         onClick={() => setShowQuickCust(true)}
-                        className="suno-btn suno-btn-primary h-[30px] px-2"
-                        title="Thêm nhanh khách hàng"
+                        className="h-[30px] px-2 rounded-[2px] bg-[#c5c5c5] hover:bg-[#b0b0b0] text-white flex items-center justify-center cursor-pointer border-0"
+                        title="Tạo mới khách hàng (F4)"
                       >
                         <Users className="w-3.5 h-3.5" />
                       </button>
 
-                      {showCustDropdown && customerResults.length > 0 && (
+                      {showCustDropdown && (customerResults.length > 0 || customerQuery.trim().length > 0) && (
                         <div className="absolute left-0 right-8 top-[31px] bg-white border border-[#ccc] shadow-lg z-30 max-h-48 overflow-y-auto">
-                          {customerResults.map((c) => (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onMouseDown={() => {
-                                patchActive((t) => ({ ...t, customer: c }));
-                                setCustomerQuery('');
-                                setShowCustDropdown(false);
-                                focusSearch();
-                              }}
-                              className="w-full text-left px-2.5 py-1.5 hover:bg-[#eef5fb] border-b border-[#f0f0f0] text-[12px] cursor-pointer"
-                            >
-                              <div className="font-semibold">{c.name}</div>
-                              <div className="text-[#777]">
-                                {c.phone || c.code} • Điểm: {c.points} • Nợ: {formatMoney(c.debt)}
-                              </div>
-                            </button>
-                          ))}
+                          {customerResults.length === 0 ? (
+                            <div className="px-2.5 py-2 text-[12px] text-[#777]">
+                              Không tìm thấy kết quả phù hợp
+                            </div>
+                          ) : (
+                            customerResults.map((c) => (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onMouseDown={() => {
+                                  patchActive((t) => ({ ...t, customer: c }));
+                                  setCustomerQuery('');
+                                  setShowCustDropdown(false);
+                                  focusSearch();
+                                }}
+                                className="w-full text-left px-2.5 py-1.5 hover:bg-[#eef5fb] border-b border-[#f0f0f0] text-[12px] cursor-pointer"
+                              >
+                                <div className="font-semibold">{c.name}</div>
+                                <div className="text-[#777]">
+                                  {c.phone || c.code} • Điểm: {c.points} • Nợ: {formatMoney(c.debt)}
+                                </div>
+                              </button>
+                            ))
+                          )}
                         </div>
                       )}
                     </div>
@@ -1697,7 +1646,7 @@ export default function PosPage() {
           <div className="px-2 py-1.5 bg-[#e6e6e6] border-t border-[#ccc] flex flex-wrap items-center gap-1.5 shrink-0">
             {[
               { label: 'Thêm hàng hóa (F2)', onClick: () => searchInputRef.current?.focus() },
-              { label: 'Khách hàng (F4)', onClick: () => customerInputRef.current?.focus() },
+              { label: 'Khách hàng (F4)', onClick: () => setShowQuickCust(true) },
               { label: 'Giảm giá (F7)', onClick: () => setShowPromoPop((v) => !v) },
               { label: 'Thu tiền (F8)', onClick: () => cashInputRef.current?.focus() },
               { label: 'Lưu (F9)', onClick: () => void handleCheckout('save') },
@@ -1910,184 +1859,49 @@ export default function PosPage() {
         );
       })()}
 
-      {/* Quick Create Customer Modal */}
+      {/* Create New Customer Modal (F4) */}
       {showQuickCust && (
-        <SunoModal
-          title="Thêm nhanh khách hàng"
-          onClose={() => setShowQuickCust(false)}
-          maxWidth="max-w-sm"
-          footer={
-            <>
-              <button type="button" onClick={() => setShowQuickCust(false)} className="suno-btn suno-btn-default">
-                Đóng
-              </button>
-              <button type="button" onClick={() => void handleQuickAddCustomer()} className="suno-btn suno-btn-primary">
-                <UserPlus className="w-3.5 h-3.5" /> Lưu khách hàng
-              </button>
-            </>
-          }
-        >
-          <div className="space-y-3">
-            <div>
-              <label className="block font-semibold mb-1">Tên khách hàng *</label>
-              <input
-                autoFocus
-                type="text"
-                value={quickCustName}
-                onChange={(e) => setQuickCustName(e.target.value)}
-                className="suno-input w-full"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold mb-1">Số điện thoại</label>
-              <input
-                type="text"
-                value={quickCustPhone}
-                onChange={(e) => setQuickCustPhone(e.target.value)}
-                className="suno-input w-full"
-              />
-            </div>
-          </div>
-        </SunoModal>
+        <PosCreateCustomerModal
+          onClose={() => {
+            setShowQuickCust(false);
+            focusSearch();
+          }}
+          onCreated={(customer) => {
+            patchActive((t) => ({ ...t, customer }));
+            setShowQuickCust(false);
+            flash('ok', `Đã thêm khách hàng ${customer.name}`);
+            focusSearch();
+          }}
+        />
       )}
 
-      {/* POS End-of-Day Report & Shift Modal */}
+      {/* POS Sales & Return Report Modal */}
       {reportModalOpen && (
-        <SunoModal
-          title="Báo cáo cuối ngày & Kết ca"
-          onClose={() => setReportModalOpen(false)}
-          maxWidth="max-w-3xl"
-          footer={
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setReportModalOpen(false);
-                  setShiftModalMode(currentShift ? 'close' : 'open');
-                }}
-                className="suno-btn suno-btn-warning"
-              >
-                {currentShift ? 'Kết ca làm việc' : 'Mở ca làm việc'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setReportModalOpen(false)}
-                className="suno-btn suno-btn-primary"
-              >
-                Đóng
-              </button>
-            </>
-          }
-        >
-          <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-3">
-              <div className="p-3 bg-[#eef5fb] border border-[#cde3f4] rounded-[2px]">
-                <div className="text-[12px] text-[#555]">Số đơn hôm nay</div>
-                <div className="text-[20px] font-bold text-[#0b87c9]">{todaySummary.sale_count}</div>
-              </div>
-              <div className="p-3 bg-[#f1f7e8] border border-[#cfe0b6] rounded-[2px]">
-                <div className="text-[12px] text-[#555]">Tiền bán hàng</div>
-                <div className="text-[20px] font-bold text-[#6c8f1d]">
-                  {formatMoney(todaySummary.total_sales)} đ
-                </div>
-              </div>
-              <div className="p-3 bg-[#fdf0ef] border border-[#f2cbc8] rounded-[2px]">
-                <div className="text-[12px] text-[#555]">Trả hàng ({todaySummary.return_count})</div>
-                <div className="text-[20px] font-bold text-[#d53f40]">
-                  {formatMoney(todaySummary.total_returns)} đ
-                </div>
-              </div>
-            </div>
-            <div className="suno-table-wrap max-h-[300px] overflow-y-auto">
-              <table className="suno-table">
-                <thead>
-                  <tr>
-                    <th>Mã phiếu</th>
-                    <th>Loại</th>
-                    <th>Khách hàng</th>
-                    <th className="text-right">Tổng tiền</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {todayOrders.map((o) => (
-                    <tr key={o.id}>
-                      <td className="font-semibold text-[#428bca]">{o.order_code}</td>
-                      <td>{o.order_type === 'return' ? 'Trả hàng' : 'Bán hàng'}</td>
-                      <td>{o.customer_name || 'Khách lẻ'}</td>
-                      <td className="text-right font-bold">{formatMoney(o.total_amount)}</td>
-                    </tr>
-                  ))}
-                  {todayOrders.length === 0 && (
-                    <tr>
-                      <td colSpan={4} className="text-center text-[#999] py-6">
-                        Hôm nay chưa có đơn hàng nào.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </SunoModal>
+        <PosReportModal
+          onClose={() => {
+            setReportModalOpen(false);
+            focusSearch();
+          }}
+          onReprintOrder={(detail) => setReceiptOrder(detail)}
+        />
       )}
 
-      {/* Return Lookup Modal */}
+      {/* POS Customer Return Modal */}
       {returnModalOpen && (
-        <SunoModal
-          title="Tìm đơn hàng để nhập trả"
-          onClose={() => setReturnModalOpen(false)}
-          maxWidth="max-w-2xl"
-        >
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={returnSearch}
-                onChange={(e) => setReturnSearch(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void openReturnLookup()}
-                placeholder="Nhập mã hóa đơn hoặc SĐT khách hàng..."
-                className="suno-input flex-1"
-              />
-              <button
-                type="button"
-                onClick={() => void openReturnLookup()}
-                className="suno-btn suno-btn-primary"
-              >
-                <Search className="w-4 h-4" /> Tìm kiếm
-              </button>
-            </div>
-            <div className="suno-table-wrap max-h-[300px] overflow-y-auto">
-              <table className="suno-table">
-                <thead>
-                  <tr>
-                    <th>Mã phiếu</th>
-                    <th>Khách hàng</th>
-                    <th className="text-right">Tổng tiền</th>
-                    <th className="w-24 text-center">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {returnOrders.map((o) => (
-                    <tr key={o.id}>
-                      <td className="font-semibold">{o.order_code}</td>
-                      <td>{o.customer_name || 'Khách lẻ'}</td>
-                      <td className="text-right font-bold">{formatMoney(o.total_amount)}</td>
-                      <td className="text-center">
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/orders?open=${o.id}`)}
-                          className="suno-btn suno-btn-primary suno-btn-sm"
-                        >
-                          Mở trả hàng
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </SunoModal>
+        <PosReturnModal
+          onClose={() => {
+            setReturnModalOpen(false);
+            focusSearch();
+          }}
+          onSuccess={(message) => {
+            setReturnModalOpen(false);
+            flash('ok', message);
+            void loadCatalog();
+            void loadShift();
+            focusSearch();
+          }}
+          onError={(message) => flash('err', message)}
+        />
       )}
 
       {shiftModalMode && (

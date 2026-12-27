@@ -227,7 +227,7 @@ export default function ReceiptPrintModal({
 
   return (
     <>
-      <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+      <div className="fixed inset-0 z-[60] bg-slate-900/60 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[92vh] flex flex-col">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
             <div className="flex items-center gap-2 text-emerald-700 font-bold">

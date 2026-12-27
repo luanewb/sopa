@@ -430,6 +430,7 @@ export interface Order {
   einvoice_cqt_code: string;
   einvoice_lookup_url: string;
   notes: string;
+  item_qty?: number;
   created_at: string;
 }
 

@@ -8,7 +8,11 @@ import type {
   UserRole,
 } from '../../shared/types';
 import { logAudit } from '../lib/audit';
-import { compactDateKey, getVietnamDateKey, getVietnamDayRangeUtc } from '../lib/dates';
+import {
+  compactDateKey,
+  getVietnamDateKey,
+  parseVietnamDateTimeToUtcIso,
+} from '../lib/dates';
 import { issueEinvoice } from '../lib/einvoice';
 import { requireAuth, requireRole, type AppEnv } from '../middleware/auth';
 
@@ -138,6 +142,8 @@ ordersRoutes.get('/', async (c) => {
   const filter = (c.req.query('filter') ?? 'all').trim();
   const cashierId = (c.req.query('cashier_id') ?? '').trim();
   const workflowStatus = (c.req.query('workflow_status') ?? '').trim();
+  const excludeCancelled = c.req.query('exclude_cancelled') === '1';
+  const searchBy = (c.req.query('search_by') ?? 'order').trim();
   const from = (c.req.query('from') ?? '').trim();
   const to = (c.req.query('to') ?? '').trim();
   const page = Math.max(1, Number(c.req.query('page') ?? 1) || 1);
@@ -154,6 +160,9 @@ ordersRoutes.get('/', async (c) => {
   if (channel === 'pos' || channel === 'online' || channel === 'supplier_return') {
     where.push('o.order_channel = ?');
     params.push(channel);
+  }
+  if (excludeCancelled) {
+    where.push("o.status != 'cancelled'");
   }
   if (filter === 'deleted') {
     where.push("(o.status = 'cancelled' OR o.workflow_status = 'cancelled')");
@@ -172,23 +181,48 @@ ordersRoutes.get('/', async (c) => {
   }
   if (from) {
     where.push('o.created_at >= ?');
-    params.push(getVietnamDayRangeUtc(from).startIso);
+    params.push(parseVietnamDateTimeToUtcIso(from, false));
   }
   if (to) {
     where.push('o.created_at < ?');
-    params.push(getVietnamDayRangeUtc(to).endIso);
+    params.push(parseVietnamDateTimeToUtcIso(to, true));
   }
   if (q) {
     const like = `%${q}%`;
-    where.push('(o.order_code LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)');
-    params.push(like, like, like);
+    if (searchBy === 'product') {
+      where.push(
+        `EXISTS (
+          SELECT 1 FROM order_items oi
+          LEFT JOIN products p ON p.id = oi.product_id
+          LEFT JOIN product_units pu ON pu.id = oi.unit_id
+          WHERE oi.order_id = o.id
+            AND (p.sku LIKE ? OR p.name LIKE ? OR pu.barcode LIKE ?)
+        )`
+      );
+      params.push(like, like, like);
+    } else if (searchBy === 'serial') {
+      where.push(
+        `(o.notes LIKE ? OR EXISTS (
+          SELECT 1 FROM order_items oi
+          LEFT JOIN products p ON p.id = oi.product_id
+          LEFT JOIN product_units pu ON pu.id = oi.unit_id
+          WHERE oi.order_id = o.id
+            AND (p.sku LIKE ? OR pu.barcode LIKE ? OR p.name LIKE ?)
+        ))`
+      );
+      params.push(like, like, like, like);
+    } else {
+      where.push('(o.order_code LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)');
+      params.push(like, like, like);
+    }
   }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-  const [listRes, summaryRow, breakdownRes] = await Promise.all([
+  const [listRes, summaryRow, breakdownRes, itemQtyRow] = await Promise.all([
     c.env.DB.prepare(
-      `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name
+      `SELECT o.*, c.name as customer_name, c.phone as customer_phone, u.full_name as cashier_name,
+              COALESCE((SELECT SUM(oi.quantity) FROM order_items oi WHERE oi.order_id = o.id), 0) as item_qty
        FROM orders o
        LEFT JOIN customers c ON c.id = o.customer_id
        LEFT JOIN users u ON u.id = o.user_id
@@ -204,7 +238,12 @@ ordersRoutes.get('/', async (c) => {
               SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN 1 ELSE 0 END) as return_count,
               COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN o.total_amount ELSE 0 END), 0) as total_sales,
               COALESCE(SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN o.total_amount ELSE 0 END), 0) as total_returns,
-              COALESCE(SUM(CASE WHEN o.status != 'cancelled' THEN o.debt_amount ELSE 0 END), 0) as total_debt
+              COALESCE(SUM(CASE WHEN o.status != 'cancelled' THEN o.debt_amount ELSE 0 END), 0) as total_debt,
+              COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN MAX(0, o.paid_cash - o.change_amount) ELSE 0 END), 0) as cash_sales,
+              COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN o.paid_transfer ELSE 0 END), 0) as transfer_sales,
+              COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN o.paid_card ELSE 0 END), 0) as card_sales,
+              COALESCE(SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN o.paid_cash ELSE 0 END), 0) as cash_returns,
+              COALESCE(SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN o.paid_transfer ELSE 0 END), 0) as transfer_returns
        FROM orders o
        LEFT JOIN customers c ON c.id = o.customer_id
        ${whereClause}`
@@ -217,6 +256,11 @@ ordersRoutes.get('/', async (c) => {
         total_sales: number;
         total_returns: number;
         total_debt: number;
+        cash_sales: number;
+        transfer_sales: number;
+        card_sales: number;
+        cash_returns: number;
+        transfer_returns: number;
       }>(),
     c.env.DB.prepare(
       `SELECT o.order_channel, o.workflow_status, COUNT(*) as cnt
@@ -227,6 +271,17 @@ ordersRoutes.get('/', async (c) => {
     )
       .bind(...params)
       .all<{ order_channel: string; workflow_status: string; cnt: number }>(),
+    c.env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN o.order_type = 'sale' AND o.status != 'cancelled' THEN oi.quantity ELSE 0 END), 0) as items_sold,
+         COALESCE(SUM(CASE WHEN o.order_type = 'return' AND o.status != 'cancelled' THEN oi.quantity ELSE 0 END), 0) as items_returned
+       FROM order_items oi
+       INNER JOIN orders o ON o.id = oi.order_id
+       LEFT JOIN customers c ON c.id = o.customer_id
+       ${whereClause}`
+    )
+      .bind(...params)
+      .first<{ items_sold: number; items_returned: number }>(),
   ]);
 
   const breakdown: Record<string, number> = {};
@@ -245,6 +300,13 @@ ordersRoutes.get('/', async (c) => {
       total_sales: summaryRow?.total_sales ?? 0,
       total_returns: summaryRow?.total_returns ?? 0,
       total_debt: summaryRow?.total_debt ?? 0,
+      items_sold: itemQtyRow?.items_sold ?? 0,
+      items_returned: itemQtyRow?.items_returned ?? 0,
+      cash_sales: summaryRow?.cash_sales ?? 0,
+      transfer_sales: summaryRow?.transfer_sales ?? 0,
+      card_sales: summaryRow?.card_sales ?? 0,
+      cash_returns: summaryRow?.cash_returns ?? 0,
+      transfer_returns: summaryRow?.transfer_returns ?? 0,
       breakdown,
     },
   });
@@ -723,11 +785,18 @@ const returnOrderSchema = z.object({
       z.object({
         order_item_id: z.string().min(1),
         quantity: z.coerce.number().positive('Số lượng trả phải lớn hơn 0'),
+        refund_unit_price: z.coerce.number().int().min(0).optional(),
       })
     )
     .min(1, 'Vui lòng chọn ít nhất 1 sản phẩm để trả'),
   refund_method: z.enum(['cash', 'transfer']).default('cash'),
   notes: z.string().trim().max(400).optional().default(''),
+  return_date: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Ngày trả không hợp lệ')
+    .optional()
+    .or(z.literal('')),
 });
 
 ordersRoutes.post('/:id/return', async (c) => {
@@ -784,6 +853,7 @@ ordersRoutes.post('/:id/return', async (c) => {
     orig: OrderItem;
     qty: number;
     baseQty: number;
+    unitPrice: number;
     lineTotal: number;
     lineVat: number;
   }[] = [];
@@ -806,10 +876,27 @@ ordersRoutes.post('/:id/return', async (c) => {
     }
     returnedByKey.set(key, alreadyReturned + reqItem.quantity);
 
-    const proportion = origIt.quantity > 0 ? reqItem.quantity / origIt.quantity : 0;
-    const lineSub = Math.round(origIt.line_total * proportion);
-    const lineVat = Math.round(origIt.vat_amount * proportion);
-    const lineRefund = Math.round(lineSub * effectiveRatio);
+    let lineSub: number;
+    let lineVat: number;
+    let lineRefund: number;
+    let unitPrice: number;
+
+    if (reqItem.refund_unit_price !== undefined) {
+      lineSub = Math.round(reqItem.quantity * reqItem.refund_unit_price);
+      lineRefund = lineSub;
+      lineVat =
+        origIt.vat_rate > 0
+          ? Math.round(lineRefund - lineRefund / (1 + origIt.vat_rate / 100))
+          : 0;
+      unitPrice = reqItem.refund_unit_price;
+    } else {
+      const proportion = origIt.quantity > 0 ? reqItem.quantity / origIt.quantity : 0;
+      lineSub = Math.round(origIt.line_total * proportion);
+      lineVat = Math.round(origIt.vat_amount * proportion);
+      lineRefund = Math.round(lineSub * effectiveRatio);
+      unitPrice = origIt.unit_price;
+    }
+
     const baseQty = Number((reqItem.quantity * origIt.conversion_rate).toFixed(4));
 
     refundSubtotal += lineSub;
@@ -819,6 +906,7 @@ ordersRoutes.post('/:id/return', async (c) => {
       orig: origIt,
       qty: reqItem.quantity,
       baseQty,
+      unitPrice,
       lineTotal: lineRefund,
       lineVat,
     });
@@ -834,6 +922,7 @@ ordersRoutes.post('/:id/return', async (c) => {
   const retOrderCode = await generateOrderCode(c.env.DB, 'TH');
   const now = new Date().toISOString();
   const todayVn = getVietnamDateKey();
+  const txDate = parsed.data.return_date || todayVn;
 
   const paidCash = parsed.data.refund_method === 'cash' ? refundTotal : 0;
   const paidTransfer = parsed.data.refund_method === 'transfer' ? refundTotal : 0;
@@ -908,7 +997,7 @@ ordersRoutes.post('/:id/return', async (c) => {
         ri.orig.conversion_rate,
         ri.qty,
         ri.baseQty,
-        ri.orig.unit_price,
+        ri.unitPrice,
         ri.orig.cost_price ?? 0,
         ri.orig.vat_rate,
         ri.lineVat,
@@ -974,12 +1063,19 @@ ordersRoutes.post('/:id/return', async (c) => {
       retOrderCode,
       `Hoàn tiền trả hàng ${retOrderCode} (đơn ${orig.order_code})`,
       user.id,
-      todayVn,
+      txDate,
       now
     )
   );
 
   await c.env.DB.batch(stmts);
+  await logAudit(
+    c.env.DB,
+    user,
+    'Đơn hàng',
+    'Trả hàng',
+    `Lập phiếu trả hàng ${retOrderCode} từ đơn ${orig.order_code}: ${refundTotal.toLocaleString('vi-VN')}đ`
+  );
   const detail = await loadOrderDetail(c.env.DB, retOrderId, user.role);
   return c.json({ order: detail, message: `Đã lập phiếu trả hàng ${retOrderCode}.` }, 201);
 });
