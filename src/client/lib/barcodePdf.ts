@@ -1,6 +1,5 @@
 import JsBarcode from 'jsbarcode';
 import { jsPDF } from 'jspdf';
-import { isValidEan13 } from './barcode';
 
 export type BarcodeLayoutId =
   | 'a5_40'
@@ -77,13 +76,13 @@ export const BARCODE_LAYOUTS: BarcodeLayoutConfig[] = [
   },
   {
     id: 'thermal_1',
-    label: 'Decan nhiệt 1 tem',
-    pageW: 50,
-    pageH: 30,
+    label: 'Decan nhiệt 1 tem (35×22mm)',
+    pageW: 35,
+    pageH: 22,
     cols: 1,
     rows: 1,
-    marginX: 1.5,
-    marginY: 1.5,
+    marginX: 0.8,
+    marginY: 0.8,
     gapX: 0,
     gapY: 0,
   },
@@ -95,7 +94,7 @@ export const BARCODE_LAYOUTS: BarcodeLayoutConfig[] = [
     cols: 2,
     rows: 1,
     marginX: 0,
-    marginY: 0.5,
+    marginY: 0.8,
     gapX: 2,
     gapY: 0,
   },
@@ -107,7 +106,7 @@ export const BARCODE_LAYOUTS: BarcodeLayoutConfig[] = [
     cols: 3,
     rows: 1,
     marginX: 0,
-    marginY: 0.5,
+    marginY: 0.8,
     gapX: 0,
     gapY: 0,
   },
@@ -128,123 +127,240 @@ export interface PdfBarcodeItem {
   qty: number;
 }
 
-function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
-  if (!text) return '';
-  if (ctx.measureText(text).width <= maxWidth) return text;
-  let clipped = text;
-  while (clipped.length > 0 && ctx.measureText(`${clipped}…`).width > maxWidth) {
-    clipped = clipped.slice(0, -1);
-  }
-  return clipped ? `${clipped}…` : '';
+interface VectorFontData {
+  tinosRegular: string;
+  tinosBold: string;
+  arimoRegular: string;
 }
 
-function renderLabelToDataUrl(
+const PT_TO_MM = 0.352778;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 8192;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, Array.from(slice));
+  }
+  return btoa(binary);
+}
+
+let cachedFontsPromise: Promise<VectorFontData | null> | null = null;
+
+export function loadVectorFonts(): Promise<VectorFontData | null> {
+  if (!cachedFontsPromise) {
+    cachedFontsPromise = (async () => {
+      try {
+        const [regRes, boldRes, arimoRes] = await Promise.all([
+          fetch('/fonts/Tinos-Regular.ttf'),
+          fetch('/fonts/Tinos-Bold.ttf'),
+          fetch('/fonts/Arimo-Regular.ttf'),
+        ]);
+        if (!regRes.ok || !boldRes.ok || !arimoRes.ok) {
+          throw new Error('Failed to fetch one or more font files');
+        }
+        const [regBuf, boldBuf, arimoBuf] = await Promise.all([
+          regRes.arrayBuffer(),
+          boldRes.arrayBuffer(),
+          arimoRes.arrayBuffer(),
+        ]);
+        return {
+          tinosRegular: arrayBufferToBase64(regBuf),
+          tinosBold: arrayBufferToBase64(boldBuf),
+          arimoRegular: arrayBufferToBase64(arimoBuf),
+        };
+      } catch {
+        cachedFontsPromise = null;
+        return null;
+      }
+    })();
+  }
+  return cachedFontsPromise;
+}
+
+export function encodeBarcodeBits(code: string): string {
+  const trimmed = (code || '').trim() || '000000000000';
+  const runEncode = (val: string): string => {
+    const out: { encodings?: { data: string }[] } = {};
+    JsBarcode(out, val, {
+      format: 'CODE128',
+      displayValue: false,
+      margin: 0,
+    });
+    const bits = (out.encodings ?? []).map((e) => e.data).join('');
+    if (!bits) throw new Error('Empty barcode encoding');
+    return bits;
+  };
+  try {
+    return runEncode(trimmed);
+  } catch {
+    const asciiSafe = trimmed.replace(/[^\x20-\x7E]/g, '').trim() || '000000000000';
+    return runEncode(asciiSafe);
+  }
+}
+
+function fitFontSize(
+  doc: jsPDF,
+  text: string,
+  maxWidth: number,
+  initialPt: number,
+  minPt: number
+): number {
+  let pt = initialPt;
+  doc.setFontSize(pt);
+  while (pt > minPt && doc.getTextWidth(text) > maxWidth) {
+    pt = Math.max(minPt, Number((pt - 0.2).toFixed(2)));
+    doc.setFontSize(pt);
+  }
+  return pt;
+}
+
+function wrapProductName(
+  doc: jsPDF,
+  rawName: string,
+  maxWidth: number,
+  maxLines: number
+): string[] {
+  const cleaned = rawName.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return [];
+  const rawLines = doc.splitTextToSize(cleaned, maxWidth) as string[];
+  if (rawLines.length <= maxLines) return rawLines;
+
+  const kept = rawLines.slice(0, maxLines - 1);
+  let tail = rawLines.slice(maxLines - 1).join(' ').trim();
+  while (tail.length > 0 && doc.getTextWidth(`${tail}…`) > maxWidth) {
+    tail = tail.slice(0, -1).trimEnd();
+  }
+  kept.push(tail ? `${tail}…` : '');
+  return kept.filter(Boolean);
+}
+
+function drawVectorLabel(
+  doc: jsPDF,
   item: PdfBarcodeItem,
+  x: number,
+  y: number,
   cellW: number,
   cellH: number,
   labelType: BarcodeLabelType,
-  currency: string
-): string {
-  const pxPerMm = 12; // ~305 DPI
-  const width = Math.max(80, Math.round(cellW * pxPerMm));
-  const height = Math.max(50, Math.round(cellH * pxPerMm));
+  currency: string,
+  hasCustomFonts: boolean
+): void {
+  const serifFont = hasCustomFonts ? 'Tinos' : 'times';
+  const sansFont = hasCustomFonts ? 'Arimo' : 'helvetica';
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  // Pure black ink for crisp thermal printing (no anti-aliased gray)
+  doc.setFillColor(0, 0, 0);
+  doc.setTextColor(0, 0, 0);
 
-  // Pure white background
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, width, height);
+  const padX = Math.max(0.8, Math.min(1.6, cellW * 0.04));
+  const padY = Math.max(0.6, Math.min(1.2, cellH * 0.04));
+  const innerW = Math.max(6, cellW - padX * 2);
+  const innerH = Math.max(6, cellH - padY * 2);
+  const centerX = x + cellW / 2;
 
-  const showName = labelType === 'code_name' || labelType === 'full';
   const showPrice = labelType === 'code_price' || labelType === 'full';
+  const showName = labelType === 'code_name' || labelType === 'full';
 
-  const padX = Math.max(4, Math.round(width * 0.05));
-  const padY = Math.max(4, Math.round(height * 0.06));
-  const innerW = width - padX * 2;
-  const innerH = height - padY * 2;
-
-  const fontFamily = '"Segoe UI", Arial, Helvetica, sans-serif';
-  const nameFontSize = Math.max(10, Math.min(24, Math.round(height * 0.145)));
-  const priceFontSize = Math.max(11, Math.min(26, Math.round(height * 0.165)));
-  const codeFontSize = Math.max(9, Math.min(20, Math.round(height * 0.115)));
-
-  const nameH = showName ? Math.round(nameFontSize * 1.25) : 0;
-  const priceH = showPrice ? Math.round(priceFontSize * 1.2) : 0;
-  const gap = Math.max(2, Math.round(height * 0.025));
-
-  const reservedTop = showName ? nameH + gap : 0;
-  const reservedBottom = showPrice ? priceH + gap : 0;
-  const barcodeBoxH = Math.max(20, innerH - reservedTop - reservedBottom);
-
-  ctx.fillStyle = '#111111';
-  ctx.textAlign = 'center';
-
-  // Draw product name on top
-  if (showName) {
-    ctx.textBaseline = 'top';
-    ctx.font = `700 ${nameFontSize}px ${fontFamily}`;
-    const labelName = truncateText(ctx, item.productName, innerW);
-    ctx.fillText(labelName, width / 2, padY);
-  }
-
-  // Render barcode onto offscreen canvas
-  const bcCanvas = document.createElement('canvas');
   const codeValue = (item.barcode || '').trim() || '000000000000';
-  const barcodeBarsH = Math.max(14, barcodeBoxH - codeFontSize - 6);
-  const drawBarcode = (format: 'EAN13' | 'CODE128') => {
-    JsBarcode(bcCanvas, codeValue, {
-      format,
-      width: Math.max(1.5, Math.min(3, width / 160)),
-      height: barcodeBarsH,
-      displayValue: true,
-      fontSize: codeFontSize,
-      font: 'Arial',
-      margin: 0,
-      textMargin: 2,
-      background: '#ffffff',
-      lineColor: '#000000',
-    });
-  };
-  try {
-    drawBarcode(isValidEan13(codeValue) ? 'EAN13' : 'CODE128');
-  } catch {
-    try {
-      drawBarcode('CODE128');
-    } catch {
-      // Fallback plain text if JsBarcode rejects exotic chars
-      ctx.textBaseline = 'middle';
-      ctx.font = `600 ${codeFontSize}px ${fontFamily}`;
-      ctx.fillText(truncateText(ctx, codeValue, innerW), width / 2, padY + reservedTop + barcodeBoxH / 2);
+  const bits = encodeBarcodeBits(codeValue);
+
+  // 1. Measure code line
+  doc.setFont(sansFont, 'normal');
+  const codePt = fitFontSize(doc, codeValue, innerW, clamp(cellH * 0.29, 4.6, 7.0), 4.2);
+  const codeH = codePt * PT_TO_MM * 1.08;
+
+  // 2. Measure price line (matches Suno style: "105.000VNĐ")
+  const formattedPrice = Math.round(item.sellPrice || 0).toLocaleString('vi-VN');
+  const priceText = `${formattedPrice}${currency.trim()}`;
+  let pricePt = clamp(cellH * 0.39, 5.5, 9.2);
+  if (showPrice) {
+    doc.setFont(serifFont, 'bold');
+    pricePt = fitFontSize(doc, priceText, innerW, pricePt, 4.8);
+  }
+  const priceH = showPrice ? pricePt * PT_TO_MM * 1.15 : 0;
+
+  // 3. Measure wrapped product name (up to 2 centered lines)
+  const namePt = clamp(cellH * 0.31, 4.6, 7.2);
+  const maxNameLines = cellH >= 15.5 ? 2 : 1;
+  let nameLines: string[] = [];
+  if (showName && item.productName.trim()) {
+    doc.setFont(serifFont, 'normal');
+    doc.setFontSize(namePt);
+    nameLines = wrapProductName(doc, item.productName, innerW, maxNameLines);
+  }
+  const nameLineH = namePt * PT_TO_MM * 1.15;
+  const nameBlockH = showName ? nameLines.length * nameLineH : 0;
+
+  // 4. Vertical spacing & barcode height
+  const gapBarCode = Math.max(0.35, cellH * 0.02);
+  const gapAfterCode = showPrice || (showName && nameLines.length > 0) ? Math.max(0.45, cellH * 0.028) : 0;
+  const gapPriceName = showPrice && showName && nameLines.length > 0 ? Math.max(0.25, cellH * 0.015) : 0;
+
+  const fixedTextH = gapBarCode + codeH + gapAfterCode + priceH + gapPriceName + nameBlockH;
+  const targetBarH =
+    labelType === 'full'
+      ? innerH * 0.32
+      : labelType === 'code_price' || labelType === 'code_name'
+        ? innerH * 0.44
+        : innerH * 0.6;
+  const maxAllowedBarH = Math.max(3.2, innerH - fixedTextH);
+  const barH = Math.max(3.2, Math.min(targetBarH, maxAllowedBarH));
+
+  const totalBlockH = barH + fixedTextH;
+  let curY = y + padY + Math.max(0, (innerH - totalBlockH) / 2);
+
+  // 5. Draw pure-vector CODE128 bars with quiet zones & merged runs
+  const quietX = Math.max(1.4, Math.min(2.6, cellW * 0.075));
+  const availBarW = Math.max(10, cellW - quietX * 2);
+  const maxModuleW = Math.min(0.42, availBarW / 82);
+  const moduleW = Math.min(availBarW / bits.length, maxModuleW);
+  const totalBarW = bits.length * moduleW;
+  const barStartX = x + (cellW - totalBarW) / 2;
+
+  let runStart = -1;
+  for (let i = 0; i <= bits.length; i++) {
+    const isBar = i < bits.length && bits[i] === '1';
+    if (isBar && runStart === -1) {
+      runStart = i;
+    } else if (!isBar && runStart !== -1) {
+      const runLen = i - runStart;
+      doc.rect(barStartX + runStart * moduleW, curY, runLen * moduleW, barH, 'F');
+      runStart = -1;
     }
   }
+  curY += barH + gapBarCode;
 
-  if (bcCanvas.width > 0 && bcCanvas.height > 0) {
-    const scale = Math.min(innerW / bcCanvas.width, barcodeBoxH / bcCanvas.height);
-    const drawW = bcCanvas.width * scale;
-    const drawH = bcCanvas.height * scale;
-    const drawX = (width - drawW) / 2;
-    const drawY = padY + reservedTop + (barcodeBoxH - drawH) / 2;
-    ctx.drawImage(bcCanvas, drawX, drawY, drawW, drawH);
-  }
+  // 6. Barcode human-readable text (Arimo regular)
+  doc.setFont(sansFont, 'normal');
+  doc.setFontSize(codePt);
+  doc.text(codeValue, centerX, curY, { align: 'center', baseline: 'top' });
+  curY += codeH + gapAfterCode;
 
-  // Draw price at bottom
+  // 7. Price (Tinos bold)
   if (showPrice) {
-    ctx.textBaseline = 'bottom';
-    ctx.font = `800 ${priceFontSize}px ${fontFamily}`;
-    const formattedPrice = Math.round(item.sellPrice || 0).toLocaleString('vi-VN');
-    const suffix = currency.trim() ? ` ${currency.trim()}` : '';
-    ctx.fillText(
-      truncateText(ctx, `${formattedPrice}${suffix}`, innerW),
-      width / 2,
-      height - padY
-    );
+    doc.setFont(serifFont, 'bold');
+    doc.setFontSize(pricePt);
+    doc.text(priceText, centerX, curY, { align: 'center', baseline: 'top' });
+    curY += priceH + gapPriceName;
   }
 
-  return canvas.toDataURL('image/png');
+  // 8. Product name (Tinos regular, up to 2 centered lines)
+  if (showName && nameLines.length > 0) {
+    doc.setFont(serifFont, 'normal');
+    doc.setFontSize(namePt);
+    for (let i = 0; i < nameLines.length; i++) {
+      doc.text(nameLines[i], centerX, curY + i * nameLineH, {
+        align: 'center',
+        baseline: 'top',
+      });
+    }
+  }
 }
 
 function buildFilename(): string {
@@ -256,23 +372,24 @@ function buildFilename(): string {
   return `in-ma-vach-${stamp}.pdf`;
 }
 
-export function generateBarcodePdf({
+export function createBarcodePdfDoc({
   items,
   layoutId,
   labelType,
   copies = 1,
-  currency = '',
+  currency = 'VNĐ',
+  fonts,
 }: {
   items: PdfBarcodeItem[];
   layoutId: BarcodeLayoutId;
   labelType: BarcodeLabelType;
   copies?: number;
   currency?: string;
-}): number {
+  fonts?: VectorFontData | null;
+}): { doc: jsPDF; count: number } | null {
   const layout = BARCODE_LAYOUTS.find((l) => l.id === layoutId) ?? BARCODE_LAYOUTS[1];
   const safeCopies = Math.max(1, Math.min(100, Math.floor(copies) || 1));
 
-  // Expand slots
   const expanded: PdfBarcodeItem[] = [];
   for (let c = 0; c < safeCopies; c++) {
     for (const item of items) {
@@ -283,7 +400,7 @@ export function generateBarcodePdf({
     }
   }
 
-  if (expanded.length === 0) return 0;
+  if (expanded.length === 0) return null;
 
   const cellW = (layout.pageW - layout.marginX * 2 - layout.gapX * (layout.cols - 1)) / layout.cols;
   const cellH = (layout.pageH - layout.marginY * 2 - layout.gapY * (layout.rows - 1)) / layout.rows;
@@ -297,16 +414,15 @@ export function generateBarcodePdf({
     compress: true,
   });
 
-  // Cache rendered PNG per unique item
-  const cache = new Map<string, string>();
-  const getImg = (it: PdfBarcodeItem) => {
-    const key = `${it.barcode}|${it.productName}|${it.sellPrice}`;
-    const existing = cache.get(key);
-    if (existing) return existing;
-    const url = renderLabelToDataUrl(it, cellW, cellH, labelType, currency);
-    cache.set(key, url);
-    return url;
-  };
+  const hasCustomFonts = Boolean(fonts);
+  if (fonts) {
+    doc.addFileToVFS('Tinos-Regular.ttf', fonts.tinosRegular);
+    doc.addFont('Tinos-Regular.ttf', 'Tinos', 'normal');
+    doc.addFileToVFS('Tinos-Bold.ttf', fonts.tinosBold);
+    doc.addFont('Tinos-Bold.ttf', 'Tinos', 'bold');
+    doc.addFileToVFS('Arimo-Regular.ttf', fonts.arimoRegular);
+    doc.addFont('Arimo-Regular.ttf', 'Arimo', 'normal');
+  }
 
   for (let i = 0; i < expanded.length; i++) {
     const pageIdx = Math.floor(i / perPage);
@@ -320,12 +436,28 @@ export function generateBarcodePdf({
     const x = layout.marginX + col * (cellW + layout.gapX);
     const y = layout.marginY + row * (cellH + layout.gapY);
 
-    const imgData = getImg(expanded[i]);
-    if (imgData) {
-      doc.addImage(imgData, 'PNG', x, y, cellW, cellH, undefined, 'FAST');
-    }
+    drawVectorLabel(doc, expanded[i], x, y, cellW, cellH, labelType, currency, hasCustomFonts);
   }
 
-  doc.save(buildFilename());
-  return expanded.length;
+  return { doc, count: expanded.length };
+}
+
+export async function generateBarcodePdf({
+  items,
+  layoutId,
+  labelType,
+  copies = 1,
+  currency = 'VNĐ',
+}: {
+  items: PdfBarcodeItem[];
+  layoutId: BarcodeLayoutId;
+  labelType: BarcodeLabelType;
+  copies?: number;
+  currency?: string;
+}): Promise<number> {
+  const fonts = await loadVectorFonts();
+  const built = createBarcodePdfDoc({ items, layoutId, labelType, copies, currency, fonts });
+  if (!built) return 0;
+  built.doc.save(buildFilename());
+  return built.count;
 }

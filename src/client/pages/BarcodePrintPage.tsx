@@ -7,6 +7,7 @@ import { parseExcelFile, parseNumber } from '../lib/excel';
 import {
   BARCODE_LABEL_TYPES,
   BARCODE_LAYOUTS,
+  encodeBarcodeBits,
   generateBarcodePdf,
   type BarcodeLabelType,
   type BarcodeLayoutId,
@@ -61,7 +62,7 @@ export default function BarcodePrintPage() {
   const [layoutId, setLayoutId] = useState<BarcodeLayoutId>('a4_65');
   const [labelType, setLabelType] = useState<BarcodeLabelType>('full');
   const [copies, setCopies] = useState<string>('1');
-  const [currency, setCurrency] = useState<string>('');
+  const [currency, setCurrency] = useState<string>('VNĐ');
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -169,12 +170,12 @@ export default function BarcodePrintPage() {
     }
   }
 
-  function handleDownloadPdf() {
+  async function handleDownloadPdf() {
     if (rows.length === 0 || totalLabels === 0) return;
     setExporting(true);
     setNotice(null);
     try {
-      const count = generateBarcodePdf({
+      const count = await generateBarcodePdf({
         items: rows.map((r) => ({
           barcode: r.barcode,
           productName: r.productName,
@@ -200,6 +201,47 @@ export default function BarcodePrintPage() {
       setExporting(false);
     }
   }
+
+  const previewItem = useMemo(() => {
+    const first = rows[0];
+    if (first) {
+      return {
+        barcode: first.barcode || '000000000000',
+        productName: first.productName,
+        sellPrice: first.sellPrice,
+        isSample: false,
+      };
+    }
+    return {
+      barcode: '8934588017117',
+      productName: 'Pepsi vàng 320ml lon',
+      sellPrice: 9000,
+      isSample: true,
+    };
+  }, [rows]);
+
+  const previewBarcodeSvg = useMemo(() => {
+    try {
+      const bits = encodeBarcodeBits(previewItem.barcode);
+      const runs: { x: number; w: number }[] = [];
+      let start = -1;
+      for (let i = 0; i <= bits.length; i++) {
+        const isBar = i < bits.length && bits[i] === '1';
+        if (isBar && start === -1) start = i;
+        else if (!isBar && start !== -1) {
+          runs.push({ x: start, w: i - start });
+          start = -1;
+        }
+      }
+      return { width: bits.length, runs };
+    } catch {
+      return null;
+    }
+  }, [previewItem.barcode]);
+
+  const previewShowPrice = labelType === 'code_price' || labelType === 'full';
+  const previewShowName = labelType === 'code_name' || labelType === 'full';
+  const previewPriceText = `${Math.round(previewItem.sellPrice || 0).toLocaleString('vi-VN')}${currency.trim()}`;
 
   const canExport = rows.length > 0 && totalLabels > 0 && !exporting;
 
@@ -452,6 +494,75 @@ export default function BarcodePrintPage() {
 
           <div className="pt-3 flex justify-end border-t border-[#e5e5e5]">
             {actionButtons}
+          </div>
+
+          {/* Xem trước mẫu tem (chuẩn vector Suno) */}
+          <div className="border border-[#e5e5e5] bg-[#f8f9fa] rounded-[3px] p-3">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[12px] font-bold text-[#555]">Xem trước mẫu tem</span>
+              {previewItem.isSample && (
+                <span className="text-[11px] text-[#888]">(Mẫu minh họa)</span>
+              )}
+            </div>
+            <div className="flex justify-center">
+              <div
+                className="bg-white border border-[#d0d0d0] shadow-xs flex flex-col items-center justify-center text-center text-black"
+                style={{ width: 210, height: 132, padding: '6px 8px' }}
+              >
+                {previewBarcodeSvg && (
+                  <svg
+                    viewBox={`0 0 ${previewBarcodeSvg.width} 38`}
+                    preserveAspectRatio="none"
+                    className="w-[88%] block"
+                    style={{
+                      height:
+                        labelType === 'full'
+                          ? 38
+                          : labelType === 'code_only'
+                            ? 70
+                            : 52,
+                    }}
+                    shapeRendering="crispEdges"
+                  >
+                    {previewBarcodeSvg.runs.map((run, idx) => (
+                      <rect
+                        key={idx}
+                        x={run.x}
+                        y={0}
+                        width={run.w}
+                        height={38}
+                        fill="#000000"
+                      />
+                    ))}
+                  </svg>
+                )}
+                <div
+                  className="text-black leading-tight mt-[2px]"
+                  style={{ fontFamily: 'Arial, Helvetica, sans-serif', fontSize: 11.5 }}
+                >
+                  {previewItem.barcode}
+                </div>
+                {previewShowPrice && (
+                  <div
+                    className="text-black font-bold leading-tight mt-[3px]"
+                    style={{ fontFamily: '"Times New Roman", Times, serif', fontSize: 15.5 }}
+                  >
+                    {previewPriceText}
+                  </div>
+                )}
+                {previewShowName && (
+                  <div
+                    className="text-black leading-[1.15] mt-[1px] line-clamp-2 max-w-full break-words"
+                    style={{ fontFamily: '"Times New Roman", Times, serif', fontSize: 12 }}
+                  >
+                    {previewItem.productName}
+                  </div>
+                )}
+              </div>
+            </div>
+            <p className="text-[11px] text-[#777] text-center mt-2 mb-0">
+              Xuất PDF vector đen tuyền (CODE128 + Times/Arial) sắc nét cho máy in nhiệt
+            </p>
           </div>
         </div>
       </div>
