@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import { Loader2, Search, X } from 'lucide-react';
 import type { ProductUnit, ProductWithUnits } from '../../shared/types';
 import { apiFetch, formatVnd } from '../lib/api';
+import { findBarcodeMatchInCache, searchCachedProducts } from '../lib/posSyncEngine';
 
 export interface ProductSearchInputHandle {
   focus: () => void;
@@ -18,6 +19,8 @@ interface ProductSearchInputProps {
   placeholder?: string;
   autoFocus?: boolean;
   autoSelectSingle?: boolean;
+  preferLocalCache?: boolean;
+  offlineOnly?: boolean;
   hideSearchIcon?: boolean;
   inputClassName?: string;
   rightHint?: ReactNode;
@@ -42,26 +45,8 @@ function resolvePreferredUnit(product: ProductWithUnits, query: string): Product
   return getBaseUnit(product);
 }
 
-function getMatchScore(product: ProductWithUnits, q: string): number {
-  const sku = product.sku.toLowerCase();
-  if (sku === q || product.units.some((u) => (u.barcode ?? '').toLowerCase() === q)) return 0;
-  if (sku.endsWith(q) || product.units.some((u) => (u.barcode ?? '').toLowerCase().endsWith(q)))
-    return 1;
-  if (sku.includes(q) || product.units.some((u) => (u.barcode ?? '').toLowerCase().includes(q)))
-    return 2;
-  if (product.name.toLowerCase().includes(q)) return 3;
-  return 99;
-}
-
 function filterLocalCatalog(catalog: ProductWithUnits[], query: string): ProductWithUnits[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return [];
-  return catalog
-    .map((product) => ({ product, score: getMatchScore(product, q) }))
-    .filter((entry) => entry.score < 99)
-    .sort((a, b) => a.score - b.score || a.product.name.localeCompare(b.product.name, 'vi'))
-    .slice(0, 20)
-    .map((entry) => entry.product);
+  return searchCachedProducts(catalog, query, 20);
 }
 
 function highlightMatch(text: string, query: string): ReactNode {
@@ -98,6 +83,8 @@ export default function ProductSearchInput({
   placeholder = 'Quét mã vạch, nhập 6 số cuối hoặc tên sản phẩm...',
   autoFocus = false,
   autoSelectSingle = false,
+  preferLocalCache = false,
+  offlineOnly = false,
   hideSearchIcon = false,
   inputClassName,
   rightHint,
@@ -157,6 +144,13 @@ export default function ProductSearchInput({
       return;
     }
 
+    if (offlineOnly || (preferLocalCache && instantMatches.length > 0)) {
+      abortRef.current?.abort();
+      setLoading(false);
+      setSearchError('');
+      return;
+    }
+
     setLoading(true);
 
     const currentReqId = ++reqIdRef.current;
@@ -198,7 +192,7 @@ export default function ProductSearchInput({
     return () => {
       clearTimeout(timer);
     };
-  }, [query, autoSelectSingle]);
+  }, [query, autoSelectSingle, offlineOnly, preferLocalCache]);
 
   useEffect(() => {
     return () => {
@@ -244,14 +238,38 @@ export default function ProductSearchInput({
     abortRef.current?.abort();
     const enterReqId = ++reqIdRef.current;
 
-    // 1. Exact barcode match in localCatalog or current results
+    // 1. Exact / unique-suffix barcode or SKU match in localCatalog or current results
     const pool = overrideQuery ? localCatalog : [...results, ...localCatalog];
-    for (const p of pool) {
-      const exactUnit = p.units.find((u) => u.barcode === q);
-      if (exactUnit) {
-        commitSelection(p, exactUnit, exactUnit.barcode ?? p.sku);
+    const localBarcodeMatch = findBarcodeMatchInCache(pool, q);
+    if (localBarcodeMatch) {
+      commitSelection(
+        localBarcodeMatch.product,
+        localBarcodeMatch.unit,
+        localBarcodeMatch.unit.barcode ?? localBarcodeMatch.product.sku
+      );
+      return;
+    }
+
+    if (offlineOnly) {
+      const localHits = filterLocalCatalog(localCatalog, q);
+      if (localHits.length === 1) {
+        const only = localHits[0];
+        const unit = resolvePreferredUnit(only, q);
+        if (unit) {
+          commitSelection(only, unit, unit.barcode ?? only.sku);
+          return;
+        }
+      }
+      if (localHits.length > 1) {
+        setResults(localHits);
+        setActiveIndex(0);
+        setOpen(true);
         return;
       }
+      setResults([]);
+      setOpen(true);
+      onNotFound?.(q);
+      return;
     }
 
     // 2. Ask server exact / unique-suffix barcode lookup

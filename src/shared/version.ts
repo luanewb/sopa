@@ -1,2 +1,2 @@
 export const APP_NAME = 'SOPA POS';
-export const APP_VERSION = '2.0.18';
+export const APP_VERSION = '2.0.19';

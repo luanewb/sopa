@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X, CheckCircle2 } from 'lucide-react';
 import type { OrderDetail } from '../../shared/types';
@@ -37,6 +37,15 @@ export default function ReceiptPrintModal({
   const paperSize = store?.paper_size ?? 'K80';
   const vatIncluded = (store?.vat_included_in_price ?? 1) === 1;
   const isReturn = order.order_type === 'return';
+  const isOfflineOrder = order.order_code.startsWith('OFF-');
+  const [qrFailed, setQrFailed] = useState(false);
+
+  useEffect(() => {
+    setQrFailed(false);
+  }, [order.id]);
+
+  const canShowQrImage =
+    (typeof navigator === 'undefined' || navigator.onLine) && !qrFailed;
 
   const qrUrl =
     !isReturn && order.paid_transfer > 0 && store?.bank_code && store?.bank_account
@@ -234,19 +243,40 @@ export default function ReceiptPrintModal({
 
       {qrUrl && (
         <div style={{ textAlign: 'center', margin: '8px 0' }}>
-          <img
-            src={qrUrl}
-            alt="VietQR"
-            style={{
-              width: compact ? 130 : 160,
-              height: 'auto',
-              margin: '0 auto',
-              imageRendering: 'pixelated',
-            }}
-          />
-          <div style={{ fontSize: compact ? 9.5 : 10.5, color: '#000000' }}>
-            Quét mã VietQR để chuyển khoản
-          </div>
+          {canShowQrImage ? (
+            <>
+              <img
+                src={qrUrl}
+                alt="VietQR"
+                onError={() => setQrFailed(true)}
+                style={{
+                  width: compact ? 130 : 160,
+                  height: 'auto',
+                  margin: '0 auto',
+                  imageRendering: 'pixelated',
+                }}
+              />
+              <div style={{ fontSize: compact ? 9.5 : 10.5, color: '#000000' }}>
+                Quét mã VietQR để chuyển khoản
+              </div>
+            </>
+          ) : (
+            <div
+              style={{
+                border: '1px dashed #000000',
+                padding: '5px 6px',
+                fontSize: compact ? 9.5 : 11,
+                color: '#000000',
+              }}
+            >
+              <div style={{ fontWeight: 700 }}>Thông tin chuyển khoản</div>
+              <div>
+                CK: {store?.bank_code} - {store?.bank_account}
+                {store?.bank_owner ? ` (${store.bank_owner})` : ''}
+              </div>
+              <div>Nội dung: {order.order_code}</div>
+            </div>
+          )}
         </div>
       )}
 
@@ -280,9 +310,14 @@ export default function ReceiptPrintModal({
       <div className="fixed inset-0 z-[60] bg-slate-900/60 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[92vh] flex flex-col">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-            <div className="flex items-center gap-2 text-emerald-700 font-bold">
+            <div className="flex items-center gap-2 flex-wrap text-emerald-700 font-bold">
               <CheckCircle2 className="w-5 h-5" />
               <span>{isReturn ? 'Phiếu trả hàng' : 'Hóa đơn'} {order.order_code}</span>
+              {isOfflineOrder && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[11px] font-semibold">
+                  Đơn Offline (chờ đồng bộ)
+                </span>
+              )}
             </div>
             <button
               onClick={onClose}

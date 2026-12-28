@@ -13,6 +13,12 @@ import type {
   StoreSettings,
 } from '../../shared/types';
 import { ApiError, apiFetch, setUnauthorizedHandler } from '../lib/api';
+import {
+  clearCachedAuthSession,
+  getCachedAuthSession,
+  setCachedAuthSession,
+} from '../lib/posOfflineDb';
+import { isNetworkError } from '../lib/posSyncEngine';
 
 interface AuthContextValue {
   loading: boolean;
@@ -41,6 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!status.initialized) {
         setUser(null);
         setStore(null);
+        void clearCachedAuthSession();
         return;
       }
 
@@ -48,12 +55,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const me = await apiFetch<AuthMeResponse>('/api/auth/me');
         setUser(me.user);
         setStore(me.store);
+        void setCachedAuthSession(me.user, me.store);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           setUser(null);
           setStore(null);
+          void clearCachedAuthSession();
+        } else if (isNetworkError(err)) {
+          const cached = await getCachedAuthSession();
+          if (cached) {
+            setInitialized(true);
+            setUser(cached.user);
+            setStore(cached.store);
+          } else {
+            throw err;
+          }
         } else {
           throw err;
+        }
+      }
+    } catch (err) {
+      if (isNetworkError(err)) {
+        const cached = await getCachedAuthSession();
+        if (cached) {
+          setInitialized(true);
+          setUser(cached.user);
+          setStore(cached.store);
         }
       }
     } finally {
@@ -64,6 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
+      void clearCachedAuthSession();
     });
     void refresh();
     return () => setUnauthorizedHandler(null);
@@ -73,11 +101,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setInitialized(true);
     setUser(nextUser);
     setStore(nextStore);
+    void setCachedAuthSession(nextUser, nextStore);
   }, []);
 
-  const updateStore = useCallback((nextStore: StoreSettings) => {
-    setStore(nextStore);
-  }, []);
+  const updateStore = useCallback(
+    (nextStore: StoreSettings) => {
+      setStore(nextStore);
+      setUser((prevUser) => {
+        if (prevUser) {
+          void setCachedAuthSession(prevUser, nextStore);
+        }
+        return prevUser;
+      });
+    },
+    []
+  );
 
   const logout = useCallback(async () => {
     try {
@@ -86,6 +124,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Ignore network errors on logout and clear local state anyway
     }
     setUser(null);
+    void clearCachedAuthSession();
   }, []);
 
   return (

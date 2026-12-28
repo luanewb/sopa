@@ -21,8 +21,12 @@ const ordersRoutes = new Hono<AppEnv>();
 
 ordersRoutes.use('*', requireAuth, requireRole('admin', 'cashier'));
 
-async function generateOrderCode(db: D1Database, prefix: 'HD' | 'TH'): Promise<string> {
-  const datePart = compactDateKey();
+async function generateOrderCode(
+  db: D1Database,
+  prefix: 'HD' | 'TH',
+  dateKey = getVietnamDateKey()
+): Promise<string> {
+  const datePart = compactDateKey(dateKey);
   const basePrefix = `${prefix}${datePart}-`;
   const row = await db
     .prepare(
@@ -36,8 +40,12 @@ async function generateOrderCode(db: D1Database, prefix: 'HD' | 'TH'): Promise<s
   return `${basePrefix}${String(next).padStart(4, '0')}`;
 }
 
-async function generateTxCode(db: D1Database, prefix: 'PT' | 'PC'): Promise<string> {
-  const datePart = compactDateKey();
+async function generateTxCode(
+  db: D1Database,
+  prefix: 'PT' | 'PC',
+  dateKey = getVietnamDateKey()
+): Promise<string> {
+  const datePart = compactDateKey(dateKey);
   const basePrefix = `${prefix}${datePart}-`;
   const row = await db
     .prepare(
@@ -134,6 +142,9 @@ const createOrderSchema = z.object({
   notes: z.string().trim().max(400).optional().default(''),
   order_channel: z.enum(['pos', 'online', 'supplier_return']).optional().default('pos'),
   workflow_status: z.enum(['draft', 'ordered', 'confirmed', 'shipping', 'completed']).optional().default('completed'),
+  client_order_id: z.string().trim().max(80).optional().nullable(),
+  offline_created_at: z.string().trim().max(40).optional().nullable(),
+  offline_order_code: z.string().trim().max(40).optional().nullable(),
 });
 
 ordersRoutes.get('/', async (c) => {
@@ -630,6 +641,29 @@ ordersRoutes.post('/', async (c) => {
   }
 
   const data = parsed.data;
+  const clientOrderId = data.client_order_id?.trim() || null;
+
+  if (clientOrderId) {
+    const existing = await c.env.DB.prepare(
+      'SELECT id FROM orders WHERE client_order_id = ? LIMIT 1'
+    )
+      .bind(clientOrderId)
+      .first<{ id: string }>();
+    if (existing) {
+      const detail = await loadOrderDetail(c.env.DB, existing.id, user.role);
+      if (detail) {
+        return c.json(
+          {
+            order: detail,
+            deduplicated: true,
+            message: `Hóa đơn ${detail.order_code} đã được đồng bộ trước đó.`,
+          },
+          200
+        );
+      }
+    }
+  }
+
   const settings = await c.env.DB.prepare(
     'SELECT vat_included_in_price, points_earn_rate, points_redeem_value FROM store_settings WHERE id = 1'
   ).first<Pick<StoreSettings, 'vat_included_in_price' | 'points_earn_rate' | 'points_redeem_value'>>();
@@ -792,10 +826,31 @@ ordersRoutes.post('/', async (c) => {
   const pointsEarned =
     isCompletedNow && customer && pointsEarnRate > 0 ? Math.floor(totalAmount / pointsEarnRate) : 0;
 
+  const nowMs = Date.now();
+  let effectiveDate = new Date(nowMs);
+  if (data.offline_created_at) {
+    const candidate = new Date(data.offline_created_at);
+    const ms = candidate.getTime();
+    const minMs = nowMs - 90 * 24 * 60 * 60 * 1000;
+    const maxMs = nowMs + 5 * 60 * 1000;
+    if (!Number.isNaN(ms) && ms >= minMs && ms <= maxMs) {
+      effectiveDate = candidate;
+    }
+  }
+
+  const now = effectiveDate.toISOString();
+  const todayVn = getVietnamDateKey(effectiveDate);
+  const offlineTag = data.offline_order_code?.trim()
+    ? `[Offline: ${data.offline_order_code.trim()}]`
+    : '';
+  let orderNotes = data.notes;
+  if (offlineTag && !orderNotes.includes(offlineTag)) {
+    const joined = orderNotes ? `${orderNotes} ${offlineTag}` : offlineTag;
+    orderNotes = joined.length > 400 ? `${joined.slice(0, 400 - offlineTag.length - 1)} ${offlineTag}`.trim() : joined;
+  }
+
   const orderId = crypto.randomUUID();
-  const orderCode = await generateOrderCode(c.env.DB, 'HD');
-  const now = new Date().toISOString();
-  const todayVn = getVietnamDateKey();
+  const orderCode = await generateOrderCode(c.env.DB, 'HD', todayVn);
 
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
@@ -803,8 +858,8 @@ ordersRoutes.post('/', async (c) => {
         id, order_code, order_type, original_order_id, customer_id, user_id, shift_id,
         subtotal, discount_amount, points_used, points_discount, vat_amount, total_amount,
         paid_cash, paid_transfer, paid_card, change_amount, debt_amount, points_earned,
-        status, order_channel, workflow_status, notes, created_at
-      ) VALUES (?, ?, 'sale', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)`
+        status, order_channel, workflow_status, notes, created_at, client_order_id
+      ) VALUES (?, ?, 'sale', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`
     ).bind(
       orderId,
       orderCode,
@@ -825,8 +880,9 @@ ordersRoutes.post('/', async (c) => {
       pointsEarned,
       data.order_channel,
       data.workflow_status,
-      data.notes,
-      now
+      orderNotes,
+      now,
+      clientOrderId
     ),
   ];
 
@@ -858,7 +914,32 @@ ordersRoutes.post('/', async (c) => {
         )
       );
     }
-    await c.env.DB.batch(stmts);
+    try {
+      await c.env.DB.batch(stmts);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (clientOrderId && msg.toLowerCase().includes('unique') && msg.toLowerCase().includes('client_order_id')) {
+        const existing = await c.env.DB.prepare(
+          'SELECT id FROM orders WHERE client_order_id = ? LIMIT 1'
+        )
+          .bind(clientOrderId)
+          .first<{ id: string }>();
+        if (existing) {
+          const detail = await loadOrderDetail(c.env.DB, existing.id, user.role);
+          if (detail) {
+            return c.json(
+              {
+                order: detail,
+                deduplicated: true,
+                message: `Hóa đơn ${detail.order_code} đã được đồng bộ trước đó.`,
+              },
+              200
+            );
+          }
+        }
+      }
+      throw err;
+    }
     await logAudit(c.env.DB, user, 'Đơn hàng', 'Tạo đơn tạm/đặt', `Tạo ${orderCode} (${data.workflow_status})`);
     const detail = await loadOrderDetail(c.env.DB, orderId, user.role);
     return c.json({ order: detail, message: `Đã lưu đơn ${orderCode}.` }, 201);
@@ -997,7 +1078,7 @@ ordersRoutes.post('/', async (c) => {
     { method: 'card', amount: data.paid_card, label: 'Thu thẻ bán hàng' },
   ];
 
-  const baseTxCode = await generateTxCode(c.env.DB, 'PT');
+  const baseTxCode = await generateTxCode(c.env.DB, 'PT', todayVn);
   let txSeq = Number(baseTxCode.slice(-4));
   const txPrefix = baseTxCode.slice(0, -4);
 
@@ -1023,7 +1104,32 @@ ordersRoutes.post('/', async (c) => {
     }
   }
 
-  await c.env.DB.batch(stmts);
+  try {
+    await c.env.DB.batch(stmts);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (clientOrderId && msg.toLowerCase().includes('unique') && msg.toLowerCase().includes('client_order_id')) {
+      const existing = await c.env.DB.prepare(
+        'SELECT id FROM orders WHERE client_order_id = ? LIMIT 1'
+      )
+        .bind(clientOrderId)
+        .first<{ id: string }>();
+      if (existing) {
+        const detail = await loadOrderDetail(c.env.DB, existing.id, user.role);
+        if (detail) {
+          return c.json(
+            {
+              order: detail,
+              deduplicated: true,
+              message: `Hóa đơn ${detail.order_code} đã được đồng bộ trước đó.`,
+            },
+            200
+          );
+        }
+      }
+    }
+    throw err;
+  }
   await logAudit(c.env.DB, user, 'Đơn hàng', 'Bán hàng', `Hoàn thành hóa đơn ${orderCode}: ${totalAmount.toLocaleString('vi-VN')}đ`);
 
   const detail = await loadOrderDetail(c.env.DB, orderId, user.role);

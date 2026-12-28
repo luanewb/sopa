@@ -17,6 +17,10 @@ import {
   ChevronsRight,
   X,
   Bookmark,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+  WifiOff,
 } from 'lucide-react';
 import type {
   Category,
@@ -36,7 +40,31 @@ import ShiftModal from '../components/ShiftModal';
 import PosReportModal from '../components/PosReportModal';
 import PosReturnModal from '../components/PosReturnModal';
 import PosCreateCustomerModal from '../components/PosCreateCustomerModal';
+import PosSyncModal from '../components/PosSyncModal';
 import ProductSearchInput, { type ProductSearchInputHandle } from '../components/ProductSearchInput';
+import {
+  adjustCachedProductStocks,
+  deleteOfflineOrder,
+  getAllCachedCategories,
+  getAllCachedCustomers,
+  getAllCachedProducts,
+  getAllCachedPromotions,
+  getAllOfflineOrders,
+  getSyncMeta,
+  nextOfflineOrderCode,
+  putOfflineOrder,
+  type OfflineOrderPayload,
+  type OfflineOrderRecord,
+} from '../lib/posOfflineDb';
+import {
+  buildOfflineOrderDetail,
+  checkServerReachable,
+  isNetworkError,
+  queryCachedCatalogGrid,
+  searchCachedCustomers,
+  syncCatalogFromServer,
+  syncOfflineOrdersToServer,
+} from '../lib/posSyncEngine';
 
 interface CartItem {
   key: string;
@@ -90,6 +118,8 @@ interface OrderTab {
   notes: string;
 }
 
+const DRAFT_TABS_KEY = 'sopa_pos_draft_tabs_v1';
+
 let tabSeq = 1;
 function makeTab(label?: string): OrderTab {
   const num = tabSeq++;
@@ -105,6 +135,43 @@ function makeTab(label?: string): OrderTab {
     paidCard: 0,
     notes: '',
   };
+}
+
+function loadInitialTabs(): OrderTab[] {
+  try {
+    const raw = localStorage.getItem(DRAFT_TABS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const sanitized: OrderTab[] = parsed
+          .filter((t): t is Partial<OrderTab> => Boolean(t && typeof t === 'object'))
+          .map((t, idx) => {
+            const label = typeof t.label === 'string' && t.label.trim() ? t.label : `#${idx + 1}`;
+            const numMatch = label.match(/^#(\d+)$/);
+            if (numMatch) {
+              const n = Number(numMatch[1]);
+              if (Number.isFinite(n) && n >= tabSeq) tabSeq = n + 1;
+            }
+            return {
+              id: typeof t.id === 'string' && t.id ? t.id : crypto.randomUUID(),
+              label,
+              items: Array.isArray(t.items) ? t.items : [],
+              customer: t.customer && typeof t.customer === 'object' ? t.customer : null,
+              orderDiscount: Number(t.orderDiscount) || 0,
+              pointsUsed: Number(t.pointsUsed) || 0,
+              paidCash: Number(t.paidCash) || 0,
+              paidTransfer: Number(t.paidTransfer) || 0,
+              paidCard: Number(t.paidCard) || 0,
+              notes: typeof t.notes === 'string' ? t.notes : '',
+            };
+          });
+        if (sanitized.length > 0) return sanitized;
+      }
+    }
+  } catch {
+    // ignore malformed draft tabs
+  }
+  return [makeTab('#1'), makeTab('#2'), makeTab('#3')];
 }
 
 function playBeep() {
@@ -131,7 +198,7 @@ function playBeep() {
 }
 
 export default function PosPage() {
-  const { user, store, logout } = useAuth();
+  const { user, store, updateStore, logout } = useAuth();
   const navigate = useNavigate();
   const vatIncluded = (store?.vat_included_in_price ?? 1) === 1;
   const pointsRedeemValue = store?.points_redeem_value ?? 1000;
@@ -180,8 +247,16 @@ export default function PosPage() {
     });
   }, []);
 
-  const [tabs, setTabs] = useState<OrderTab[]>(() => [makeTab('#1'), makeTab('#2'), makeTab('#3')]);
+  const [tabs, setTabs] = useState<OrderTab[]>(loadInitialTabs);
   const [activeTabId, setActiveTabId] = useState<string>(() => '');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_TABS_KEY, JSON.stringify(tabs));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [tabs]);
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
@@ -222,14 +297,43 @@ export default function PosPage() {
     [activeTab?.id]
   );
 
+  // Offline cache & sync state
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
+  );
+  const [allCachedProducts, setAllCachedProducts] = useState<ProductWithUnits[]>([]);
+  const [allCachedCustomers, setAllCachedCustomers] = useState<Customer[]>([]);
+  const [offlineOrders, setOfflineOrders] = useState<OfflineOrderRecord[]>([]);
+  const [syncingCatalog, setSyncingCatalog] = useState(false);
+  const [syncingOrders, setSyncingOrders] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [splitQrFailed, setSplitQrFailed] = useState(false);
+
   // Catalog state (Right panel 58%)
   const [categories, setCategories] = useState<Category[]>([]);
   const [catFilter, setCatFilter] = useState('');
   const [sortMode, setSortMode] = useState<'updated' | 'new' | 'best'>('updated');
   const [gridPage, setGridPage] = useState(1);
-  const [gridTotal, setGridTotal] = useState(0);
-  const [catalog, setCatalog] = useState<ProductWithUnits[]>([]);
+  const [remoteGridTotal, setRemoteGridTotal] = useState(0);
+  const [remoteCatalog, setRemoteCatalog] = useState<ProductWithUnits[]>([]);
   const gridLimit = 15;
+
+  const hasLocalCatalog = allCachedProducts.length > 0;
+  const cachedGridResult = useMemo(
+    () =>
+      hasLocalCatalog
+        ? queryCachedCatalogGrid(allCachedProducts, {
+            categoryId: catFilter,
+            sortMode,
+            page: gridPage,
+            limit: gridLimit,
+          })
+        : null,
+    [allCachedProducts, catFilter, gridLimit, gridPage, hasLocalCatalog, sortMode]
+  );
+  const catalog = cachedGridResult ? cachedGridResult.products : remoteCatalog;
+  const gridTotal = cachedGridResult ? cachedGridResult.total : remoteGridTotal;
 
   // Checkout popovers & toggles
   const [checkoutExpanded, setCheckoutExpanded] = useState(true);
@@ -284,7 +388,23 @@ export default function PosPage() {
     setTimeout(() => setToast((prev) => (prev?.text === text ? null : prev)), 3000);
   }, []);
 
+  const refreshOfflineQueue = useCallback(async () => {
+    const rows = await getAllOfflineOrders();
+    setOfflineOrders(rows);
+    return rows;
+  }, []);
+
+  const loadShift = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ shift: ShiftLiveSummary | null }>('/api/shifts/current');
+      setCurrentShift(res.shift);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadCatalog = useCallback(async () => {
+    if (hasLocalCatalog || !isOnline) return;
     try {
       const qs = new URLSearchParams({
         status: 'active',
@@ -297,32 +417,214 @@ export default function PosPage() {
       const res = await apiFetch<{ products: ProductWithUnits[]; total: number }>(
         `/api/products?${qs.toString()}`
       );
-      setCatalog(res.products);
-      setGridTotal(res.total);
+      setRemoteCatalog(res.products);
+      setRemoteGridTotal(res.total);
     } catch {
       // ignore
     }
-  }, [catFilter, gridPage, sortMode]);
+  }, [catFilter, gridPage, hasLocalCatalog, isOnline, sortMode]);
 
-  const loadShift = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ shift: ShiftLiveSummary | null }>('/api/shifts/current');
-      setCurrentShift(res.shift);
-    } catch {
-      // ignore
-    }
+  const runCatalogSync = useCallback(
+    async (opts?: { forceFull?: boolean; silent?: boolean }) => {
+      setSyncingCatalog(true);
+      try {
+        const result = await syncCatalogFromServer({ forceFull: opts?.forceFull });
+        const [cachedProds, cachedCusts] = await Promise.all([
+          getAllCachedProducts(),
+          getAllCachedCustomers(),
+        ]);
+        setAllCachedProducts(cachedProds);
+        setAllCachedCustomers(cachedCusts);
+        setCategories(result.categories);
+        setPromotions(result.promotions);
+        setLastSyncedAt(result.syncedAt);
+        setIsOnline(true);
+        if (result.store) {
+          updateStore(result.store);
+        }
+        if (!opts?.silent) {
+          flash(
+            'ok',
+            `Đã đồng bộ ${cachedProds.length} sản phẩm và ${cachedCusts.length} khách hàng vào trình duyệt.`
+          );
+        }
+      } catch (err) {
+        if (isNetworkError(err)) {
+          setIsOnline(false);
+          if (!opts?.silent) {
+            flash('err', 'Mất kết nối Internet — không thể đồng bộ dữ liệu lúc này.');
+          }
+        } else if (!opts?.silent) {
+          flash(
+            'err',
+            err instanceof ApiError ? err.message : 'Không thể đồng bộ dữ liệu từ máy chủ.'
+          );
+        }
+      } finally {
+        setSyncingCatalog(false);
+      }
+    },
+    [flash, updateStore]
+  );
+
+  const runOrderSync = useCallback(
+    async (opts?: { onlyClientOrderId?: string; silent?: boolean }) => {
+      setSyncingOrders(true);
+      try {
+        const res = await syncOfflineOrdersToServer({
+          onlyClientOrderId: opts?.onlyClientOrderId,
+          onQueueChange: () => {
+            void refreshOfflineQueue();
+          },
+        });
+        await refreshOfflineQueue();
+        if (res.authExpired) {
+          flash('err', 'Phiên đăng nhập đã hết hạn — vui lòng đăng nhập lại để đồng bộ đơn chờ.');
+          return res;
+        }
+        if (res.syncedCount > 0) {
+          setIsOnline(true);
+          if (!opts?.silent) {
+            flash('ok', `Đã tự động đồng bộ ${res.syncedCount} hóa đơn Offline lên máy chủ.`);
+          }
+          void runCatalogSync({ silent: true });
+          void loadShift();
+        } else if (res.failedCount > 0 && !opts?.silent) {
+          flash('err', `Có ${res.failedCount} hóa đơn đồng bộ lỗi. Bấm biểu tượng Đám mây để kiểm tra.`);
+        }
+        return res;
+      } finally {
+        setSyncingOrders(false);
+      }
+    },
+    [flash, loadShift, refreshOfflineQueue, runCatalogSync]
+  );
+
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
+  const offlineOrdersCountRef = useRef(offlineOrders.length);
+  offlineOrdersCountRef.current = offlineOrders.length;
+  const lastSyncedAtRef = useRef(lastSyncedAt);
+  lastSyncedAtRef.current = lastSyncedAt;
+  const runCatalogSyncRef = useRef(runCatalogSync);
+  runCatalogSyncRef.current = runCatalogSync;
+  const runOrderSyncRef = useRef(runOrderSync);
+  runOrderSyncRef.current = runOrderSync;
+  const loadShiftRef = useRef(loadShift);
+  loadShiftRef.current = loadShift;
+
+  // Hydrate IndexedDB cache immediately on mount, then delta-sync if online
+  useEffect(() => {
+    let cancelled = false;
+    searchInputRef.current?.focus();
+
+    (async () => {
+      const [prods, cats, custs, promos, queue, localSyncTime] = await Promise.all([
+        getAllCachedProducts(),
+        getAllCachedCategories(),
+        getAllCachedCustomers(),
+        getAllCachedPromotions(),
+        getAllOfflineOrders(),
+        getSyncMeta<string>('last_local_sync_time'),
+      ]);
+      if (cancelled) return;
+
+      if (prods.length > 0) setAllCachedProducts(prods);
+      if (cats.length > 0) setCategories(cats);
+      if (custs.length > 0) setAllCachedCustomers(custs);
+      if (promos.length > 0) setPromotions(promos);
+      setOfflineOrders(queue);
+      if (localSyncTime) setLastSyncedAt(localSyncTime);
+
+      const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+      if (onlineNow) {
+        if (queue.length > 0) {
+          await runOrderSyncRef.current({ silent: false });
+        }
+        await runCatalogSyncRef.current({ silent: true });
+        void loadShiftRef.current();
+      } else {
+        setIsOnline(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
+  // Online / Offline event listeners + periodic reachability & delta sync
   useEffect(() => {
-    apiFetch<{ categories: Category[] }>('/api/categories')
-      .then((r) => setCategories(r.categories))
-      .catch(() => {});
-    apiFetch<{ promotions: Promotion[] }>('/api/promotions?active_only=1')
-      .then((r) => setPromotions(r.promotions))
-      .catch(() => {});
-    void loadShift();
-    searchInputRef.current?.focus();
-  }, [loadShift]);
+    const handleOffline = () => {
+      setIsOnline(false);
+      flash('err', 'Mất kết nối Internet — Chuyển sang chế độ bán hàng Offline.');
+    };
+
+    const handleOnline = async () => {
+      const reachable = await checkServerReachable();
+      if (!reachable) {
+        setIsOnline(false);
+        return;
+      }
+      setIsOnline(true);
+      flash('ok', 'Đã có kết nối Internet trở lại.');
+      if (offlineOrdersCountRef.current > 0) {
+        await runOrderSyncRef.current({ silent: false });
+      }
+      void runCatalogSyncRef.current({ silent: true });
+      void loadShiftRef.current();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isOnlineRef.current) return;
+      const lastMs = lastSyncedAtRef.current ? new Date(lastSyncedAtRef.current).getTime() : 0;
+      if (Date.now() - lastMs > 60_000) {
+        void runCatalogSyncRef.current({ silent: true });
+      }
+      if (offlineOrdersCountRef.current > 0) {
+        void runOrderSyncRef.current({ silent: false });
+      }
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    // Every 20s: if offline or pending offline orders exist, probe server and auto-sync
+    const probeTimer = setInterval(async () => {
+      if (isOnlineRef.current && offlineOrdersCountRef.current === 0) return;
+      const reachable = await checkServerReachable();
+      if (!reachable) {
+        if (isOnlineRef.current) setIsOnline(false);
+        return;
+      }
+      const wasOffline = !isOnlineRef.current;
+      setIsOnline(true);
+      if (offlineOrdersCountRef.current > 0) {
+        await runOrderSyncRef.current({ silent: false });
+      } else if (wasOffline) {
+        flash('ok', 'Đã khôi phục kết nối máy chủ.');
+        void runCatalogSyncRef.current({ silent: true });
+        void loadShiftRef.current();
+      }
+    }, 20_000);
+
+    // Every 5 min while online: delta-sync catalog so prices/stock stay fresh
+    const deltaTimer = setInterval(() => {
+      if (isOnlineRef.current && document.visibilityState === 'visible') {
+        void runCatalogSyncRef.current({ silent: true });
+      }
+    }, 5 * 60_000);
+
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      clearInterval(probeTimer);
+      clearInterval(deltaTimer);
+    };
+  }, [flash]);
 
   useEffect(() => {
     void loadCatalog();
@@ -330,6 +632,10 @@ export default function PosPage() {
 
   useEffect(() => {
     if (!showCustDropdown) return;
+    const localHits = searchCachedCustomers(allCachedCustomers, customerQuery, 8);
+    setCustomerResults(localHits);
+
+    if (!isOnline || (localHits.length >= 3 && allCachedCustomers.length > 0)) return;
     const t = setTimeout(async () => {
       try {
         const r = await apiFetch<{ customers: Customer[] }>(
@@ -337,11 +643,11 @@ export default function PosPage() {
         );
         setCustomerResults(r.customers);
       } catch {
-        // ignore
+        // ignore and keep local hits
       }
     }, 150);
     return () => clearTimeout(t);
-  }, [customerQuery, showCustDropdown]);
+  }, [allCachedCustomers, customerQuery, isOnline, showCustDropdown]);
 
   // Order totals calculation
   const totals = useMemo(() => {
@@ -378,6 +684,10 @@ export default function PosPage() {
 
     return { subtotal, orderDiscount, pointsDiscount, vat, payable, paidTotal, change, debt, earnPoints };
   }, [activeTab, pointsEarnRate, pointsRedeemValue, vatIncluded]);
+
+  useEffect(() => {
+    setSplitQrFailed(false);
+  }, [activeTab?.paidTransfer, totals.payable, showSplitPay]);
 
   const restoreItemQty = useCallback(
     (itemKey: string, qty: number) => {
@@ -466,46 +776,156 @@ export default function PosPage() {
         flash('err', 'Giỏ hàng đang trống!');
         return;
       }
-      const isOnline = mode === 'online';
+      const isOrderChannelOnline = mode === 'online';
       let paidCash = activeTab.paidCash;
       let paidTransfer = activeTab.paidTransfer;
       let paidCard = activeTab.paidCard;
 
       // Convenience: if cashier left paid fields at 0 on POS save/print, assume exact cash payment
-      if (!isOnline && paidCash === 0 && paidTransfer === 0 && paidCard === 0) {
+      if (!isOrderChannelOnline && paidCash === 0 && paidTransfer === 0 && paidCard === 0) {
         paidCash = totals.payable;
       }
-      if (!isOnline && paidCash + paidTransfer + paidCard < totals.payable && !activeTab.customer) {
+      if (!isOrderChannelOnline && paidCash + paidTransfer + paidCard < totals.payable && !activeTab.customer) {
         flash('err', 'Vui lòng chọn khách hàng để ghi công nợ hoặc nhập đủ tiền khách đưa.');
         return;
       }
 
+      const clientOrderId = crypto.randomUUID();
+      const createdAtIso = new Date().toISOString();
+      const orderChannel: 'pos' | 'online' = isOrderChannelOnline ? 'online' : 'pos';
+      const workflowStatus: 'ordered' | 'completed' = isOrderChannelOnline ? 'ordered' : 'completed';
+
+      const basePayload = {
+        customer_id: activeTab.customer?.id ?? null,
+        items: activeTab.items.map((it) => ({
+          product_id: it.product.id,
+          unit_id: it.unit.id,
+          quantity: it.quantity,
+          unit_price: it.unit_price,
+          discount_amount: getLineDiscountAmount(it),
+        })),
+        discount_amount: activeTab.orderDiscount,
+        points_used: activeTab.pointsUsed,
+        paid_cash: paidCash,
+        paid_transfer: paidTransfer,
+        paid_card: paidCard,
+        notes: activeTab.notes,
+        order_channel: orderChannel,
+        workflow_status: workflowStatus,
+        client_order_id: clientOrderId,
+      };
+
+      const applyLocalStockDelta = async () => {
+        if (isOrderChannelOnline) return;
+        const deltas = activeTab.items.map((it) => ({
+          product_id: it.product.id,
+          delta_base_qty: -Number((it.quantity * it.unit.conversion_rate).toFixed(4)),
+        }));
+        const updatedProducts = await adjustCachedProductStocks(deltas);
+        if (updatedProducts.length > 0) {
+          setAllCachedProducts(updatedProducts);
+        }
+      };
+
+      const saveAsOfflineOrder = async () => {
+        const localOrderCode = await nextOfflineOrderCode();
+        const totalPaid = paidCash + paidTransfer + paidCard;
+        const changeAmount =
+          workflowStatus === 'completed' && totalPaid >= totals.payable
+            ? totalPaid - totals.payable
+            : 0;
+        const debtAmount =
+          workflowStatus === 'completed'
+            ? Math.max(0, totals.payable - totalPaid)
+            : Math.max(0, totals.payable - totalPaid);
+        const pointsEarned =
+          workflowStatus === 'completed' && activeTab.customer && pointsEarnRate > 0
+            ? Math.floor(totals.payable / pointsEarnRate)
+            : 0;
+
+        const offlinePayload: OfflineOrderPayload = {
+          ...basePayload,
+          offline_created_at: createdAtIso,
+          offline_order_code: localOrderCode,
+        };
+
+        const receiptSnapshot = buildOfflineOrderDetail({
+          clientOrderId,
+          localOrderCode,
+          createdAt: createdAtIso,
+          user,
+          customer: activeTab.customer,
+          items: activeTab.items.map((it) => ({
+            product: it.product,
+            unit: it.unit,
+            quantity: it.quantity,
+            unit_price: it.unit_price,
+            discount_amount: getLineDiscountAmount(it),
+          })),
+          subtotal: totals.subtotal,
+          orderDiscount: totals.orderDiscount,
+          pointsUsed: activeTab.pointsUsed,
+          pointsDiscount: totals.pointsDiscount,
+          vatAmount: totals.vat,
+          totalAmount: totals.payable,
+          paidCash,
+          paidTransfer,
+          paidCard,
+          changeAmount,
+          debtAmount,
+          pointsEarned,
+          notes: activeTab.notes,
+          orderChannel,
+          workflowStatus,
+          vatIncluded,
+        });
+
+        await putOfflineOrder({
+          client_order_id: clientOrderId,
+          local_order_code: localOrderCode,
+          payload: offlinePayload,
+          receipt_snapshot: receiptSnapshot,
+          status: 'pending',
+          error_message: '',
+          retry_count: 0,
+          created_at: createdAtIso,
+          last_attempt_at: null,
+        });
+
+        await applyLocalStockDelta();
+        await refreshOfflineQueue();
+
+        flash(
+          'ok',
+          `Đã lưu đơn tạm ${localOrderCode} (Offline) — sẽ tự động đồng bộ khi có mạng.`
+        );
+        if (posEinvoiceEnabled && issueEinvoiceOnCheckout) {
+          setIssueEinvoiceOnCheckout(false);
+        }
+        if (mode === 'print') {
+          setReceiptOrder(receiptSnapshot);
+        }
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === activeTab.id ? { ...makeTab(t.label), id: t.id } : t
+          )
+        );
+        searchInputRef.current?.focus();
+      };
+
       setSubmitting(true);
       try {
+        if (!isOnlineRef.current) {
+          await saveAsOfflineOrder();
+          return;
+        }
         const res = await apiFetch<{ order: OrderDetail; message: string }>('/api/orders', {
           method: 'POST',
-          body: JSON.stringify({
-            customer_id: activeTab.customer?.id ?? null,
-            items: activeTab.items.map((it) => ({
-              product_id: it.product.id,
-              unit_id: it.unit.id,
-              quantity: it.quantity,
-              unit_price: it.unit_price,
-              discount_amount: getLineDiscountAmount(it),
-            })),
-            discount_amount: activeTab.orderDiscount,
-            points_used: activeTab.pointsUsed,
-            paid_cash: paidCash,
-            paid_transfer: paidTransfer,
-            paid_card: paidCard,
-            notes: activeTab.notes,
-            order_channel: isOnline ? 'online' : 'pos',
-            workflow_status: isOnline ? 'ordered' : 'completed',
-          }),
+          body: JSON.stringify(basePayload),
         });
         let finalOrder = res.order;
         let finalMsg = res.message;
-        if (!isOnline && posEinvoiceEnabled && issueEinvoiceOnCheckout) {
+        if (!isOrderChannelOnline && posEinvoiceEnabled && issueEinvoiceOnCheckout) {
           try {
             const einvRes = await apiFetch<{ order: OrderDetail; message: string }>(
               `/api/orders/${res.order.id}/einvoice`,
@@ -531,16 +951,38 @@ export default function PosPage() {
             t.id === activeTab.id ? { ...makeTab(t.label), id: t.id } : t
           )
         );
+        await applyLocalStockDelta();
         void loadCatalog();
         void loadShift();
         searchInputRef.current?.focus();
       } catch (err) {
-        flash('err', err instanceof ApiError ? err.message : 'Lưu hóa đơn thất bại.');
+        if (isNetworkError(err)) {
+          setIsOnline(false);
+          try {
+            await saveAsOfflineOrder();
+          } catch {
+            flash('err', 'Mất kết nối mạng và không thể lưu đơn vào bộ nhớ đệm trình duyệt.');
+          }
+        } else {
+          flash('err', err instanceof ApiError ? err.message : 'Lưu hóa đơn thất bại.');
+        }
       } finally {
         setSubmitting(false);
       }
     },
-    [activeTab, flash, issueEinvoiceOnCheckout, loadCatalog, loadShift, posEinvoiceEnabled, totals.payable]
+    [
+      activeTab,
+      flash,
+      issueEinvoiceOnCheckout,
+      loadCatalog,
+      loadShift,
+      pointsEarnRate,
+      posEinvoiceEnabled,
+      refreshOfflineQueue,
+      totals,
+      user,
+      vatIncluded,
+    ]
   );
 
   // Keyboard Shortcuts F2 / F4 / F7 / F8 / F9 / F10 / Ctrl+F9
@@ -551,6 +993,10 @@ export default function PosPage() {
         searchInputRef.current?.focus();
       } else if (e.key === 'F4') {
         e.preventDefault();
+        if (!isOnlineRef.current) {
+          flash('err', 'Cần có kết nối Internet để tạo mới khách hàng.');
+          return;
+        }
         setShowQuickCust(true);
       } else if (e.key === 'F7') {
         e.preventDefault();
@@ -570,7 +1016,7 @@ export default function PosPage() {
         e.preventDefault();
         void handleCheckout('print');
       } else if (e.key === 'Escape') {
-        if (showQuickCust || reportModalOpen || returnModalOpen || shiftModalMode || receiptOrder) {
+        if (showQuickCust || reportModalOpen || returnModalOpen || shiftModalMode || receiptOrder || syncModalOpen) {
           return;
         }
         setDiscountPopover(null);
@@ -579,7 +1025,7 @@ export default function PosPage() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [focusSearch, handleCheckout, receiptOrder, reportModalOpen, returnModalOpen, shiftModalMode, showQuickCust]);
+  }, [flash, focusSearch, handleCheckout, receiptOrder, reportModalOpen, returnModalOpen, shiftModalMode, showQuickCust, syncModalOpen]);
 
   // Global barcode scanner capture when focus is not inside a text/form input
   useEffect(() => {
@@ -590,6 +1036,7 @@ export default function PosPage() {
       Boolean(shiftModalMode) ||
       Boolean(receiptOrder) ||
       Boolean(discountPopover) ||
+      syncModalOpen ||
       showPromoPop ||
       showSplitPay;
 
@@ -625,6 +1072,7 @@ export default function PosPage() {
     showPromoPop,
     showQuickCust,
     showSplitPay,
+    syncModalOpen,
   ]);
 
   function addNewTab() {
@@ -660,6 +1108,21 @@ export default function PosPage() {
       : '';
 
   const totalGridPages = Math.max(1, Math.ceil(gridTotal / gridLimit));
+  const failedOfflineCount = useMemo(
+    () => offlineOrders.filter((o) => o.status === 'failed').length,
+    [offlineOrders]
+  );
+
+  const requireOnlineForAction = useCallback(
+    (actionName: string): boolean => {
+      if (!isOnlineRef.current) {
+        flash('err', `Cần có kết nối Internet để sử dụng tính năng "${actionName}".`);
+        return false;
+      }
+      return true;
+    },
+    [flash]
+  );
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#f4f4f4] text-[13px]">
@@ -669,7 +1132,9 @@ export default function PosPage() {
           <ProductSearchInput
             inputRef={searchInputRef}
             handleRef={searchHandleRef}
-            localCatalog={catalog}
+            localCatalog={hasLocalCatalog ? allCachedProducts : catalog}
+            preferLocalCache={hasLocalCatalog}
+            offlineOnly={!isOnline}
             mode="pos"
             autoFocus
             autoSelectSingle
@@ -682,7 +1147,10 @@ export default function PosPage() {
         <nav className="hidden md:flex flex-1 items-center justify-center gap-2.5 text-[13px] shrink-0">
           <button
             type="button"
-            onClick={() => setReportModalOpen(true)}
+            onClick={() => {
+              if (!requireOnlineForAction('Báo cáo')) return;
+              setReportModalOpen(true);
+            }}
             className="hover:underline text-white bg-transparent border-0 cursor-pointer font-normal p-0"
           >
             Báo cáo
@@ -699,7 +1167,10 @@ export default function PosPage() {
           <span className="text-white/80">|</span>
           <button
             type="button"
-            onClick={() => setReturnModalOpen(true)}
+            onClick={() => {
+              if (!requireOnlineForAction('Nhập trả')) return;
+              setReturnModalOpen(true);
+            }}
             className="hover:underline text-white bg-transparent border-0 cursor-pointer font-normal p-0"
           >
             Nhập trả
@@ -707,12 +1178,55 @@ export default function PosPage() {
         </nav>
 
         <div className="flex items-center gap-2.5 shrink-0 text-[12.5px]">
-          <span
-            title="Trực tuyến"
-            className="hidden sm:inline-flex items-center gap-1 text-[#b7f5b0]"
+          {/* Suno-style Cloud Sync Button + Badge */}
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            title={
+              offlineOrders.length > 0
+                ? `${offlineOrders.length} hóa đơn Offline chờ đồng bộ (bấm để xem)`
+                : lastSyncedAt
+                ? 'Tất cả đơn đã đồng bộ — bấm để quản lý cache Offline'
+                : 'Đồng bộ dữ liệu Offline'
+            }
+            className="relative h-[30px] w-[36px] rounded-[3px] bg-white/15 hover:bg-white/25 border border-white/30 flex items-center justify-center text-white cursor-pointer transition-colors"
           >
-            <Signal className="w-4 h-4" />
-          </span>
+            {syncingCatalog || syncingOrders ? (
+              <RefreshCw className="w-4 h-4 animate-spin" />
+            ) : isOnline ? (
+              <Cloud className="w-4 h-4" />
+            ) : (
+              <CloudOff className="w-4 h-4 text-[#ffe08a]" />
+            )}
+            <span
+              className={`absolute -top-1.5 -right-2 min-w-[18px] h-[18px] px-1 rounded-full text-[10.5px] font-bold flex items-center justify-center leading-none border border-white shadow-xs ${
+                failedOfflineCount > 0
+                  ? 'bg-[#d9534f] text-white'
+                  : offlineOrders.length > 0
+                  ? 'bg-[#f0ad4e] text-[#222]'
+                  : 'bg-[#5cb85c] text-white'
+              }`}
+            >
+              {offlineOrders.length}
+            </span>
+          </button>
+
+          {isOnline ? (
+            <span
+              title="Trực tuyến"
+              className="hidden sm:inline-flex items-center gap-1 text-[#b7f5b0]"
+            >
+              <Signal className="w-4 h-4" />
+            </span>
+          ) : (
+            <span
+              title="Đang mất mạng — Chế độ bán Offline"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#f0ad4e] text-[#222] font-semibold text-[11px]"
+            >
+              <WifiOff className="w-3.5 h-3.5" />
+              Offline
+            </span>
+          )}
 
           <div className="hidden lg:flex items-center gap-1.5">
             <span className="opacity-90">Cửa hàng</span>
@@ -741,6 +1255,7 @@ export default function PosPage() {
                     type="button"
                     onClick={() => {
                       setUserMenuOpen(false);
+                      if (!requireOnlineForAction(currentShift ? 'Kết ca làm việc' : 'Mở ca làm việc')) return;
                       setShiftModalMode(currentShift ? 'close' : 'open');
                     }}
                     className="w-full text-left px-3 py-1.5 hover:bg-[#428bca] hover:text-white cursor-pointer"
@@ -770,6 +1285,27 @@ export default function PosPage() {
           </div>
         </div>
       </header>
+
+      {/* Offline status banner */}
+      {!isOnline && (
+        <div className="bg-[#fff3cd] border-b border-[#ffeeba] text-[#856404] px-3 py-1 text-[12px] flex items-center justify-between gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1.5">
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              <strong>Đang mất kết nối Internet</strong> — Chế độ bán hàng Offline đang hoạt động (dữ liệu từ bộ nhớ đệm). Đơn hàng sẽ tự động đồng bộ khi có mạng.
+            </span>
+          </span>
+          {offlineOrders.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSyncModalOpen(true)}
+              className="underline font-semibold whitespace-nowrap cursor-pointer bg-transparent border-0 text-[#856404] p-0"
+            >
+              Xem {offlineOrders.length} đơn chờ
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Toast message */}
       {toast && (
@@ -1167,7 +1703,10 @@ export default function PosPage() {
                       )}
                       <button
                         type="button"
-                        onClick={() => setShowQuickCust(true)}
+                        onClick={() => {
+                          if (!requireOnlineForAction('Tạo mới khách hàng')) return;
+                          setShowQuickCust(true);
+                        }}
                         className="h-[30px] px-2 rounded-[2px] bg-[#c5c5c5] hover:bg-[#b0b0b0] text-white flex items-center justify-center cursor-pointer border-0"
                         title="Tạo mới khách hàng (F4)"
                       >
@@ -1410,12 +1949,25 @@ export default function PosPage() {
                           </div>
                           {vietQrUrl && (
                             <div className="text-center pt-1 border-t">
-                              <div className="text-[11px] text-[#707070] mb-1">Quét mã VietQR để chuyển khoản:</div>
-                              <img
-                                src={vietQrUrl}
-                                alt="VietQR"
-                                className="w-[160px] h-[160px] mx-auto border border-[#eee] object-contain"
-                              />
+                              {isOnline && !splitQrFailed ? (
+                                <>
+                                  <div className="text-[11px] text-[#707070] mb-1">Quét mã VietQR để chuyển khoản:</div>
+                                  <img
+                                    src={vietQrUrl}
+                                    alt="VietQR"
+                                    onError={() => setSplitQrFailed(true)}
+                                    className="w-[160px] h-[160px] mx-auto border border-[#eee] object-contain"
+                                  />
+                                </>
+                              ) : (
+                                <div className="bg-[#f5f9fc] border border-dashed border-[#0b87c9] rounded-[2px] p-2 text-[11.5px] text-[#333] space-y-0.5">
+                                  <div className="font-semibold text-[#2b7dbc]">Thông tin chuyển khoản</div>
+                                  <div>Ngân hàng: <strong>{store?.bank_code}</strong></div>
+                                  <div>Số TK: <strong>{store?.bank_account}</strong></div>
+                                  {store?.bank_owner && <div>Chủ TK: <strong>{store.bank_owner}</strong></div>}
+                                  <div className="text-[10.5px] text-[#707070]">(Không tải được ảnh VietQR khi Offline)</div>
+                                </div>
+                              )}
                             </div>
                           )}
                           <button
@@ -1656,7 +2208,13 @@ export default function PosPage() {
           <div className="px-2 py-1.5 bg-[#e6e6e6] border-t border-[#ccc] flex flex-wrap items-center gap-1.5 shrink-0">
             {[
               { label: 'Thêm hàng hóa (F2)', onClick: () => searchInputRef.current?.focus() },
-              { label: 'Khách hàng (F4)', onClick: () => setShowQuickCust(true) },
+              {
+                label: 'Khách hàng (F4)',
+                onClick: () => {
+                  if (!requireOnlineForAction('Tạo mới khách hàng')) return;
+                  setShowQuickCust(true);
+                },
+              },
               { label: 'Giảm giá (F7)', onClick: () => setShowPromoPop((v) => !v) },
               { label: 'Thu tiền (F8)', onClick: () => cashInputRef.current?.focus() },
               { label: 'Lưu (F9)', onClick: () => void handleCheckout('save') },
@@ -1922,6 +2480,31 @@ export default function PosPage() {
           onSuccess={() => {
             setShiftModalMode(null);
             void loadShift();
+          }}
+        />
+      )}
+
+      {syncModalOpen && (
+        <PosSyncModal
+          isOnline={isOnline}
+          syncingCatalog={syncingCatalog}
+          syncingOrders={syncingOrders}
+          cachedProductsCount={allCachedProducts.length}
+          cachedCustomersCount={allCachedCustomers.length}
+          lastSyncedAt={lastSyncedAt}
+          offlineOrders={offlineOrders}
+          onSyncCatalog={(forceFull) => void runCatalogSync({ forceFull })}
+          onSyncAllOrders={() => void runOrderSync()}
+          onRetryOrder={(id) => void runOrderSync({ onlyClientOrderId: id })}
+          onDeleteOrder={async (id) => {
+            await deleteOfflineOrder(id);
+            await refreshOfflineQueue();
+            flash('ok', 'Đã xóa hóa đơn khỏi hàng đợi Offline.');
+          }}
+          onReprintOrder={(detail) => setReceiptOrder(detail)}
+          onClose={() => {
+            setSyncModalOpen(false);
+            focusSearch();
           }}
         />
       )}
