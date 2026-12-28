@@ -313,6 +313,99 @@ ordersRoutes.get('/', async (c) => {
   });
 });
 
+async function buildOrderReversalStatements(
+  db: D1Database,
+  order: Order,
+  origOrder: { total_amount: number; points_earned: number } | undefined,
+  deletingIds: Set<string>,
+  now: string
+): Promise<D1PreparedStatement[]> {
+  const stmts: D1PreparedStatement[] = [];
+  const { results: movements } = await db
+    .prepare(
+      'SELECT id, batch_id, quantity_change FROM stock_movements WHERE reference_id = ?'
+    )
+    .bind(order.order_code)
+    .all<{ id: string; batch_id: string | null; quantity_change: number }>();
+
+  const hasUnreversedEffects = movements.length > 0;
+
+  for (const mv of movements) {
+    if (mv.batch_id && mv.quantity_change !== 0) {
+      stmts.push(
+        db
+          .prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?')
+          .bind(mv.quantity_change, mv.batch_id)
+      );
+    }
+  }
+
+  if (hasUnreversedEffects) {
+    stmts.push(
+      db.prepare('DELETE FROM stock_movements WHERE reference_id = ?').bind(order.order_code)
+    );
+  }
+
+  stmts.push(
+    db.prepare('DELETE FROM cashbook_transactions WHERE reference_id = ?').bind(order.order_code)
+  );
+
+  if (hasUnreversedEffects && order.customer_id) {
+    if (order.order_type === 'sale') {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE customers
+             SET points = MAX(0, points + ? - ?),
+                 debt = MAX(0, debt - ?),
+                 total_spent = MAX(0, total_spent - ?),
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(
+            order.points_used,
+            order.points_earned,
+            order.debt_amount,
+            order.total_amount,
+            now,
+            order.customer_id
+          )
+      );
+    } else if (order.order_type === 'return') {
+      const pointsToRestore =
+        origOrder && origOrder.total_amount > 0
+          ? Math.round((origOrder.points_earned * order.total_amount) / origOrder.total_amount)
+          : 0;
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE customers
+             SET total_spent = total_spent + ?,
+                 points = points + ?,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(order.total_amount, pointsToRestore, now, order.customer_id)
+      );
+    }
+  }
+
+  if (
+    hasUnreversedEffects &&
+    order.order_type === 'return' &&
+    order.original_order_id &&
+    !deletingIds.has(order.original_order_id)
+  ) {
+    stmts.push(
+      db
+        .prepare("UPDATE orders SET status = 'completed' WHERE id = ? AND status = 'refunded'")
+        .bind(order.original_order_id)
+    );
+  }
+
+  return stmts;
+}
+
 async function deleteOrders(
   db: D1Database,
   rawIds: string[],
@@ -421,94 +514,12 @@ async function deleteOrders(
   const now = new Date().toISOString();
 
   for (const order of sortedOrders) {
-    const { results: movements } = await db
-      .prepare(
-        'SELECT id, batch_id, quantity_change FROM stock_movements WHERE reference_id = ?'
-      )
-      .bind(order.order_code)
-      .all<{ id: string; batch_id: string | null; quantity_change: number }>();
-
-    for (const mv of movements) {
-      if (mv.batch_id && mv.quantity_change !== 0) {
-        stmts.push(
-          db
-            .prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?')
-            .bind(mv.quantity_change, mv.batch_id)
-        );
-      }
-    }
-
-    if (movements.length > 0) {
-      stmts.push(
-        db.prepare('DELETE FROM stock_movements WHERE reference_id = ?').bind(order.order_code)
-      );
-    }
-
+    const orig = order.original_order_id
+      ? origOrderCache.get(order.original_order_id)
+      : undefined;
+    const reversalStmts = await buildOrderReversalStatements(db, order, orig, idSet, now);
     stmts.push(
-      db.prepare('DELETE FROM cashbook_transactions WHERE reference_id = ?').bind(order.order_code)
-    );
-
-    if (order.customer_id) {
-      if (
-        order.order_type === 'sale' &&
-        (movements.length > 0 ||
-          order.workflow_status === 'completed' ||
-          order.status === 'refunded')
-      ) {
-        stmts.push(
-          db
-            .prepare(
-              `UPDATE customers
-               SET points = MAX(0, points + ? - ?),
-                   debt = MAX(0, debt - ?),
-                   total_spent = MAX(0, total_spent - ?),
-                   updated_at = ?
-               WHERE id = ?`
-            )
-            .bind(
-              order.points_used,
-              order.points_earned,
-              order.debt_amount,
-              order.total_amount,
-              now,
-              order.customer_id
-            )
-        );
-      } else if (order.order_type === 'return') {
-        const orig = order.original_order_id
-          ? origOrderCache.get(order.original_order_id)
-          : undefined;
-        const pointsToRestore =
-          orig && orig.total_amount > 0
-            ? Math.round((orig.points_earned * order.total_amount) / orig.total_amount)
-            : 0;
-        stmts.push(
-          db
-            .prepare(
-              `UPDATE customers
-               SET total_spent = total_spent + ?,
-                   points = points + ?,
-                   updated_at = ?
-               WHERE id = ?`
-            )
-            .bind(order.total_amount, pointsToRestore, now, order.customer_id)
-        );
-      }
-    }
-
-    if (
-      order.order_type === 'return' &&
-      order.original_order_id &&
-      !idSet.has(order.original_order_id)
-    ) {
-      stmts.push(
-        db
-          .prepare("UPDATE orders SET status = 'completed' WHERE id = ? AND status = 'refunded'")
-          .bind(order.original_order_id)
-      );
-    }
-
-    stmts.push(
+      ...reversalStmts,
       db.prepare('DELETE FROM order_items WHERE order_id = ?').bind(order.id),
       db.prepare('DELETE FROM orders WHERE id = ?').bind(order.id)
     );
@@ -1014,15 +1025,85 @@ ordersRoutes.patch('/:id/status', async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'Trạng thái không hợp lệ.' }, 400);
   }
-  const existing = await c.env.DB.prepare('SELECT id, order_code, workflow_status, status FROM orders WHERE id = ?')
+  const existing = await c.env.DB.prepare('SELECT * FROM orders WHERE id = ?')
     .bind(id)
-    .first<{ id: string; order_code: string; workflow_status: string; status: string }>();
+    .first<Order>();
   if (!existing) {
     return c.json({ error: 'Không tìm thấy đơn hàng.' }, 404);
   }
-  const nextStatus = parsed.data.workflow_status === 'cancelled' ? 'cancelled' : existing.status;
-  await c.env.DB.prepare('UPDATE orders SET workflow_status = ?, status = ? WHERE id = ?')
-    .bind(parsed.data.workflow_status, nextStatus, id)
+
+  if (existing.status === 'cancelled') {
+    if (parsed.data.workflow_status === 'cancelled') {
+      return c.json({ error: 'Đơn hàng này đã ở trạng thái đã hủy.' }, 409);
+    }
+    return c.json({ error: 'Đơn hàng đã hủy không thể đổi sang trạng thái khác.' }, 400);
+  }
+
+  if (parsed.data.workflow_status === 'cancelled') {
+    if (existing.order_type === 'sale') {
+      const { results: activeReturns } = await c.env.DB.prepare(
+        "SELECT order_code FROM orders WHERE original_order_id = ? AND order_type = 'return' AND status != 'cancelled'"
+      )
+        .bind(existing.id)
+        .all<{ order_code: string }>();
+
+      if (activeReturns.length > 0) {
+        const codes = activeReturns
+          .slice(0, 10)
+          .map((r) => r.order_code)
+          .join(', ');
+        const suffix =
+          activeReturns.length > 10 ? ` và ${activeReturns.length - 10} phiếu khác` : '';
+        return c.json(
+          {
+            error: `Không thể hủy đơn vì còn phiếu trả hàng chưa hủy: ${codes}${suffix}. Vui lòng hủy phiếu trả hàng trước.`,
+          },
+          409
+        );
+      }
+    }
+
+    let origOrder: { total_amount: number; points_earned: number } | undefined;
+    if (existing.order_type === 'return' && existing.original_order_id) {
+      const row = await c.env.DB.prepare(
+        'SELECT total_amount, points_earned FROM orders WHERE id = ?'
+      )
+        .bind(existing.original_order_id)
+        .first<{ total_amount: number; points_earned: number }>();
+      if (row) origOrder = row;
+    }
+
+    const now = new Date().toISOString();
+    const stmts = await buildOrderReversalStatements(
+      c.env.DB,
+      existing,
+      origOrder,
+      new Set([existing.id]),
+      now
+    );
+    stmts.push(
+      c.env.DB.prepare(
+        "UPDATE orders SET workflow_status = 'cancelled', status = 'cancelled', debt_amount = 0 WHERE id = ?"
+      ).bind(existing.id)
+    );
+    await c.env.DB.batch(stmts);
+
+    await logAudit(
+      c.env.DB,
+      user,
+      'Đơn hàng',
+      'Hủy đơn hàng',
+      `Hủy đơn ${existing.order_code} (đã hoàn kho, xóa thu chi và cập nhật công nợ)`
+    );
+    const updated = await loadOrderDetail(c.env.DB, id, user.role);
+    return c.json({
+      order: updated,
+      message: `Đã hủy đơn ${existing.order_code} và hoàn lại tồn kho, thu chi liên quan.`,
+    });
+  }
+
+  await c.env.DB.prepare('UPDATE orders SET workflow_status = ? WHERE id = ?')
+    .bind(parsed.data.workflow_status, id)
     .run();
   await logAudit(
     c.env.DB,

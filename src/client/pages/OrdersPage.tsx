@@ -95,6 +95,8 @@ export default function OrdersPage() {
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ ids: string[]; codes: string[] } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [cancelTarget, setCancelTarget] = useState<{ id: string; code: string } | null>(null);
+  const [cancelling, setCancelling] = useState(false);
 
   const allSelected = orders.length > 0 && orders.every((o) => selectedIds.includes(o.id));
   const someSelected = orders.some((o) => selectedIds.includes(o.id));
@@ -210,10 +212,37 @@ export default function OrdersPage() {
         body: JSON.stringify({ workflow_status: nextStatus }),
       });
       if (selectedOrder?.id === id) setSelectedOrder(res.order);
+      setMsgType('success');
+      setMsg('Đã cập nhật trạng thái đơn hàng.');
       void loadOrders();
     } catch (err) {
       setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Lỗi cập nhật trạng thái.');
+    }
+  }
+
+  async function handleConfirmCancel() {
+    if (!cancelTarget) return;
+    setCancelling(true);
+    try {
+      const res = await apiFetch<{ order: OrderDetail; message: string }>(
+        `/api/orders/${cancelTarget.id}/status`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ workflow_status: 'cancelled' }),
+        }
+      );
+      if (selectedOrder?.id === cancelTarget.id) setSelectedOrder(res.order);
+      setCancelTarget(null);
+      setMsgType('success');
+      setMsg(res.message);
+      await loadOrders();
+    } catch (err) {
+      setMsgType('error');
+      setMsg(err instanceof ApiError ? err.message : 'Không thể hủy đơn hàng.');
+      setCancelTarget(null);
+    } finally {
+      setCancelling(false);
     }
   }
 
@@ -345,6 +374,47 @@ export default function OrdersPage() {
       'DonHang'
     );
   }
+
+  const cancelModal = cancelTarget ? (
+    <SunoModal
+      title="Xác nhận hủy đơn hàng"
+      onClose={() => {
+        if (!cancelling) setCancelTarget(null);
+      }}
+      maxWidth="max-w-md"
+      footer={
+        <>
+          <button
+            type="button"
+            disabled={cancelling}
+            onClick={() => setCancelTarget(null)}
+            className="suno-btn suno-btn-default"
+          >
+            Đóng
+          </button>
+          <button
+            type="button"
+            disabled={cancelling}
+            onClick={() => void handleConfirmCancel()}
+            className="suno-btn suno-btn-danger"
+          >
+            {cancelling ? 'Đang hủy...' : 'Xác nhận hủy đơn'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-2 text-[13px] text-[#333]">
+        <p>
+          Bạn có chắc muốn hủy đơn hàng <strong className="text-[#428bca]">{cancelTarget.code}</strong>?
+        </p>
+        <p className="text-[#666] text-[12.5px]">
+          Đơn hàng sẽ chuyển sang trạng thái <strong>Đã hủy</strong> và vẫn được lưu trong danh sách
+          để Admin kiểm tra. Hệ thống sẽ tự hoàn lại tồn kho, xóa phiếu thu/chi liên quan và cập
+          nhật lại công nợ/điểm tích lũy của khách hàng.
+        </p>
+      </div>
+    </SunoModal>
+  ) : null;
 
   const deleteModal = deleteTarget ? (
     <SunoModal
@@ -526,9 +596,24 @@ export default function OrdersPage() {
                 <div className="flex justify-between items-center">
                   <span className="text-[#707070]">Trạng thái:</span>
                   <select
-                    value={selectedOrder.workflow_status ?? 'completed'}
-                    onChange={(e) => void handleUpdateStatus(selectedOrder.id, e.target.value)}
-                    className="suno-select suno-select-sm"
+                    disabled={selectedOrder.status === 'cancelled'}
+                    value={
+                      selectedOrder.status === 'cancelled'
+                        ? 'cancelled'
+                        : selectedOrder.workflow_status ?? 'completed'
+                    }
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (next === 'cancelled') {
+                        setCancelTarget({
+                          id: selectedOrder.id,
+                          code: selectedOrder.order_code,
+                        });
+                        return;
+                      }
+                      void handleUpdateStatus(selectedOrder.id, next);
+                    }}
+                    className="suno-select suno-select-sm disabled:opacity-60 disabled:cursor-not-allowed"
                   >
                     <option value="draft">Lưu tạm</option>
                     <option value="ordered">Đã đặt</option>
@@ -688,6 +773,7 @@ export default function OrdersPage() {
         {printOrder && (
           <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
         )}
+        {cancelModal}
         {deleteModal}
       </div>
     );
@@ -782,7 +868,7 @@ export default function OrdersPage() {
             className="suno-select"
           >
             <option value="all">Đơn hàng</option>
-            <option value="deleted">Đơn hàng đã xóa</option>
+            <option value="deleted">Đơn hàng đã hủy</option>
             <option value="debt">Đơn hàng còn nợ</option>
             <option value="supplier_return">Đơn xuất trả NCC</option>
           </select>
@@ -976,18 +1062,19 @@ export default function OrdersPage() {
                           >
                             <Printer className="w-3.5 h-3.5" />
                           </button>
-                          {isAdmin && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setDeleteTarget({ ids: [o.id], codes: [o.order_code] })
-                              }
-                              className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
-                              title="Xóa đơn hàng"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            disabled={o.status === 'cancelled'}
+                            onClick={() => setCancelTarget({ id: o.id, code: o.order_code })}
+                            className={
+                              o.status === 'cancelled'
+                                ? 'text-[#ccc] cursor-not-allowed'
+                                : 'text-[#dd5a43] hover:opacity-75 cursor-pointer'
+                            }
+                            title={o.status === 'cancelled' ? 'Đơn đã hủy' : 'Hủy đơn'}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -1103,6 +1190,7 @@ export default function OrdersPage() {
       {printOrder && (
         <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
       )}
+      {cancelModal}
       {deleteModal}
     </div>
   );
