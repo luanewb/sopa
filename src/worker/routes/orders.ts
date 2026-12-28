@@ -318,8 +318,10 @@ async function buildOrderReversalStatements(
   order: Order,
   origOrder: { total_amount: number; points_earned: number } | undefined,
   deletingIds: Set<string>,
-  now: string
+  now: string,
+  options?: { restoreInventory?: boolean }
 ): Promise<D1PreparedStatement[]> {
+  const restoreInventory = options?.restoreInventory ?? true;
   const stmts: D1PreparedStatement[] = [];
   const { results: movements } = await db
     .prepare(
@@ -330,13 +332,15 @@ async function buildOrderReversalStatements(
 
   const hasUnreversedEffects = movements.length > 0;
 
-  for (const mv of movements) {
-    if (mv.batch_id && mv.quantity_change !== 0) {
-      stmts.push(
-        db
-          .prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?')
-          .bind(mv.quantity_change, mv.batch_id)
-      );
+  if (restoreInventory) {
+    for (const mv of movements) {
+      if (mv.batch_id && mv.quantity_change !== 0) {
+        stmts.push(
+          db
+            .prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?')
+            .bind(mv.quantity_change, mv.batch_id)
+        );
+      }
     }
   }
 
@@ -409,7 +413,8 @@ async function buildOrderReversalStatements(
 async function deleteOrders(
   db: D1Database,
   rawIds: string[],
-  user: AuthUser
+  user: AuthUser,
+  restoreInventory = true
 ): Promise<
   | { ok: true; deleted_count: number; deleted_codes: string[]; message: string }
   | { ok: false; status: 400 | 404 | 409; error: string }
@@ -517,7 +522,9 @@ async function deleteOrders(
     const orig = order.original_order_id
       ? origOrderCache.get(order.original_order_id)
       : undefined;
-    const reversalStmts = await buildOrderReversalStatements(db, order, orig, idSet, now);
+    const reversalStmts = await buildOrderReversalStatements(db, order, orig, idSet, now, {
+      restoreInventory,
+    });
     stmts.push(
       ...reversalStmts,
       db.prepare('DELETE FROM order_items WHERE order_id = ?').bind(order.id),
@@ -530,18 +537,20 @@ async function deleteOrders(
   const deletedCodes = sortedOrders.map((o) => o.order_code);
   const previewCodes = deletedCodes.slice(0, 10).join(', ');
   const moreSuffix = deletedCodes.length > 10 ? ` ... (+${deletedCodes.length - 10})` : '';
+  const invAuditLabel = restoreInventory ? 'có hoàn kho' : 'không hoàn kho';
   await logAudit(
     db,
     user,
     'Đơn hàng',
     'Xóa đơn hàng',
-    `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng: ${previewCodes}${moreSuffix}`
+    `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng (${invAuditLabel}): ${previewCodes}${moreSuffix}`
   );
 
+  const invMsgLabel = restoreInventory ? 'đã hoàn kho' : 'không hoàn kho';
   const message =
     deletedCodes.length === 1
-      ? `Đã xóa vĩnh viễn đơn hàng ${deletedCodes[0]}.`
-      : `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng.`;
+      ? `Đã xóa vĩnh viễn đơn hàng ${deletedCodes[0]} (${invMsgLabel}).`
+      : `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng (${invMsgLabel}).`;
 
   return {
     ok: true,
@@ -556,6 +565,7 @@ const bulkDeleteSchema = z.object({
     .array(z.string().min(1))
     .min(1, 'Vui lòng chọn ít nhất 1 đơn hàng để xóa.')
     .max(300, 'Chỉ có thể xóa tối đa 300 đơn hàng mỗi lần.'),
+  restore_inventory: z.boolean().optional().default(true),
 });
 
 ordersRoutes.post('/bulk-delete', requireRole('admin'), async (c) => {
@@ -568,7 +578,12 @@ ordersRoutes.post('/bulk-delete', requireRole('admin'), async (c) => {
       400
     );
   }
-  const result = await deleteOrders(c.env.DB, parsed.data.ids, user);
+  const result = await deleteOrders(
+    c.env.DB,
+    parsed.data.ids,
+    user,
+    parsed.data.restore_inventory
+  );
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }
@@ -581,7 +596,9 @@ ordersRoutes.post('/bulk-delete', requireRole('admin'), async (c) => {
 
 ordersRoutes.delete('/:id', requireRole('admin'), async (c) => {
   const user = c.get('user');
-  const result = await deleteOrders(c.env.DB, [c.req.param('id')], user);
+  const restoreParam = (c.req.query('restore_inventory') ?? '1').trim().toLowerCase();
+  const restoreInventory = !(restoreParam === '0' || restoreParam === 'false');
+  const result = await deleteOrders(c.env.DB, [c.req.param('id')], user, restoreInventory);
   if (!result.ok) {
     return c.json({ error: result.error }, result.status);
   }

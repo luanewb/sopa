@@ -94,7 +94,13 @@ export default function OrdersPage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ ids: string[]; codes: string[] } | null>(null);
+  const [restoreInventoryOnDelete, setRestoreInventoryOnDelete] = useState(true);
   const [deleting, setDeleting] = useState(false);
+
+  function openDeleteModal(ids: string[], codes: string[]) {
+    setRestoreInventoryOnDelete(true);
+    setDeleteTarget({ ids, codes });
+  }
   const [cancelTarget, setCancelTarget] = useState<{ id: string; code: string } | null>(null);
   const [cancelling, setCancelling] = useState(false);
 
@@ -285,12 +291,18 @@ export default function OrdersPage() {
     try {
       const res =
         deleteTarget.ids.length === 1
-          ? await apiFetch<{ message: string }>(`/api/orders/${deleteTarget.ids[0]}`, {
-              method: 'DELETE',
-            })
+          ? await apiFetch<{ message: string }>(
+              `/api/orders/${deleteTarget.ids[0]}?restore_inventory=${restoreInventoryOnDelete ? '1' : '0'}`,
+              {
+                method: 'DELETE',
+              }
+            )
           : await apiFetch<{ message: string }>('/api/orders/bulk-delete', {
               method: 'POST',
-              body: JSON.stringify({ ids: deleteTarget.ids }),
+              body: JSON.stringify({
+                ids: deleteTarget.ids,
+                restore_inventory: restoreInventoryOnDelete,
+              }),
             });
       const deletedSet = new Set(deleteTarget.ids);
       setDeleteTarget(null);
@@ -444,7 +456,7 @@ export default function OrdersPage() {
         </>
       }
     >
-      <div className="space-y-2 text-[13px] text-[#333]">
+      <div className="space-y-3 text-[13px] text-[#333]">
         <p>
           Bạn có chắc muốn xóa vĩnh viễn <strong>{deleteTarget.ids.length}</strong> đơn hàng sau?
         </p>
@@ -452,9 +464,49 @@ export default function OrdersPage() {
           {deleteTarget.codes.slice(0, 10).join(', ')}
           {deleteTarget.codes.length > 10 && ` và ${deleteTarget.codes.length - 10} đơn khác`}
         </div>
+        <div className="space-y-2 p-2.5 bg-[#fcfcfc] border border-[#e5e5e5] rounded-[2px]">
+          <div className="text-[12.5px] font-semibold text-[#555]">Xử lý tồn kho hàng hóa:</div>
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input
+              type="radio"
+              name="restoreInventoryOnDelete"
+              checked={restoreInventoryOnDelete}
+              disabled={deleting}
+              onChange={() => setRestoreInventoryOnDelete(true)}
+              className="mt-0.5 cursor-pointer"
+            />
+            <span>
+              <strong className="block text-[#333]">Cho hàng hóa về kho</strong>
+              <span className="block text-[12px] text-[#666]">
+                Hoàn lại số lượng sản phẩm của đơn hàng vào tồn kho.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input
+              type="radio"
+              name="restoreInventoryOnDelete"
+              checked={!restoreInventoryOnDelete}
+              disabled={deleting}
+              onChange={() => setRestoreInventoryOnDelete(false)}
+              className="mt-0.5 cursor-pointer"
+            />
+            <span>
+              <strong className="block text-[#333]">Không cho hàng hóa về kho</strong>
+              <span className="block text-[12px] text-[#666]">
+                Giữ nguyên tồn kho hiện tại, chỉ xóa đơn hàng khỏi dữ liệu.
+              </span>
+            </span>
+          </label>
+          <div className="text-[11.5px] text-[#777] pt-1 border-t border-[#eee]">
+            Lưu ý: Với đơn đã ở trạng thái &quot;Đã hủy&quot;, hàng hóa đã được hoàn về kho lúc hủy
+            nên sẽ không cộng thêm tồn kho.
+          </div>
+        </div>
         <p className="text-[#a94442] text-[12.5px]">
-          Thao tác này không thể hoàn tác. Hệ thống sẽ hoàn lại tồn kho, xóa phiếu thu/chi liên quan
-          và tính lại công nợ/điểm tích lũy của khách hàng.
+          Thao tác này không thể hoàn tác. Hệ thống sẽ{' '}
+          {restoreInventoryOnDelete ? 'hoàn lại tồn kho, ' : 'giữ nguyên tồn kho, '}xóa phiếu
+          thu/chi liên quan và tính lại công nợ/điểm tích lũy của khách hàng.
         </p>
       </div>
     </SunoModal>
@@ -508,9 +560,7 @@ export default function OrdersPage() {
             {isAdmin && (
               <button
                 type="button"
-                onClick={() =>
-                  setDeleteTarget({ ids: [selectedOrder.id], codes: [selectedOrder.order_code] })
-                }
+                onClick={() => openDeleteModal([selectedOrder.id], [selectedOrder.order_code])}
                 className="suno-btn suno-btn-danger"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Xóa đơn hàng
@@ -814,10 +864,10 @@ export default function OrdersPage() {
               type="button"
               onClick={() => {
                 const picked = orders.filter((o) => selectedIds.includes(o.id));
-                setDeleteTarget({
-                  ids: picked.map((o) => o.id),
-                  codes: picked.map((o) => o.order_code),
-                });
+                openDeleteModal(
+                  picked.map((o) => o.id),
+                  picked.map((o) => o.order_code)
+                );
               }}
               className="suno-btn suno-btn-danger"
             >
