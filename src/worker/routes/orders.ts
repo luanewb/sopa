@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type {
+  AuthUser,
   Order,
   OrderDetail,
   OrderItem,
@@ -309,6 +310,274 @@ ordersRoutes.get('/', async (c) => {
       transfer_returns: summaryRow?.transfer_returns ?? 0,
       breakdown,
     },
+  });
+});
+
+async function deleteOrders(
+  db: D1Database,
+  rawIds: string[],
+  user: AuthUser
+): Promise<
+  | { ok: true; deleted_count: number; deleted_codes: string[]; message: string }
+  | { ok: false; status: 400 | 404 | 409; error: string }
+> {
+  const uniqueIds = Array.from(new Set(rawIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { ok: false, status: 400, error: 'Vui lòng chọn ít nhất 1 đơn hàng để xóa.' };
+  }
+  if (uniqueIds.length > 300) {
+    return { ok: false, status: 400, error: 'Chỉ có thể xóa tối đa 300 đơn hàng mỗi lần.' };
+  }
+
+  const targetOrders: Order[] = [];
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const chunk = uniqueIds.slice(i, i + 50);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const { results } = await db
+      .prepare(`SELECT * FROM orders WHERE id IN (${placeholders})`)
+      .bind(...chunk)
+      .all<Order>();
+    targetOrders.push(...results);
+  }
+
+  if (targetOrders.length === 0) {
+    return { ok: false, status: 404, error: 'Không tìm thấy đơn hàng cần xóa.' };
+  }
+
+  const idSet = new Set(targetOrders.map((o) => o.id));
+  const saleIds = targetOrders.filter((o) => o.order_type === 'sale').map((o) => o.id);
+
+  if (saleIds.length > 0) {
+    const blockingReturns: { id: string; order_code: string; original_order_id: string | null }[] = [];
+    for (let i = 0; i < saleIds.length; i += 50) {
+      const chunk = saleIds.slice(i, i + 50);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const { results } = await db
+        .prepare(
+          `SELECT id, order_code, original_order_id
+           FROM orders
+           WHERE original_order_id IN (${placeholders}) AND order_type = 'return'`
+        )
+        .bind(...chunk)
+        .all<{ id: string; order_code: string; original_order_id: string | null }>();
+      for (const r of results) {
+        if (!idSet.has(r.id)) {
+          blockingReturns.push(r);
+        }
+      }
+    }
+
+    if (blockingReturns.length > 0) {
+      const codes = blockingReturns
+        .slice(0, 10)
+        .map((r) => r.order_code)
+        .join(', ');
+      const suffix =
+        blockingReturns.length > 10 ? ` và ${blockingReturns.length - 10} phiếu khác` : '';
+      return {
+        ok: false,
+        status: 409,
+        error: `Không thể xóa vì còn phiếu trả hàng liên kết chưa được chọn xóa: ${codes}${suffix}. Vui lòng xóa phiếu trả hàng trước hoặc chọn xóa cùng lúc.`,
+      };
+    }
+  }
+
+  // Delete return orders before sale orders to satisfy original_order_id FK constraint
+  const sortedOrders = [...targetOrders].sort((a, b) => {
+    if (a.order_type === b.order_type) return 0;
+    return a.order_type === 'return' ? -1 : 1;
+  });
+
+  const origOrderCache = new Map<string, { total_amount: number; points_earned: number }>();
+  for (const o of targetOrders) {
+    origOrderCache.set(o.id, { total_amount: o.total_amount, points_earned: o.points_earned });
+  }
+
+  const missingOrigIds = Array.from(
+    new Set(
+      sortedOrders
+        .filter(
+          (o) =>
+            o.order_type === 'return' &&
+            o.original_order_id &&
+            !origOrderCache.has(o.original_order_id)
+        )
+        .map((o) => o.original_order_id as string)
+    )
+  );
+  for (let i = 0; i < missingOrigIds.length; i += 50) {
+    const chunk = missingOrigIds.slice(i, i + 50);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const { results } = await db
+      .prepare(`SELECT id, total_amount, points_earned FROM orders WHERE id IN (${placeholders})`)
+      .bind(...chunk)
+      .all<{ id: string; total_amount: number; points_earned: number }>();
+    for (const r of results) {
+      origOrderCache.set(r.id, { total_amount: r.total_amount, points_earned: r.points_earned });
+    }
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  const now = new Date().toISOString();
+
+  for (const order of sortedOrders) {
+    const { results: movements } = await db
+      .prepare(
+        'SELECT id, batch_id, quantity_change FROM stock_movements WHERE reference_id = ?'
+      )
+      .bind(order.order_code)
+      .all<{ id: string; batch_id: string | null; quantity_change: number }>();
+
+    for (const mv of movements) {
+      if (mv.batch_id && mv.quantity_change !== 0) {
+        stmts.push(
+          db
+            .prepare('UPDATE inventory_batches SET quantity = quantity - ? WHERE id = ?')
+            .bind(mv.quantity_change, mv.batch_id)
+        );
+      }
+    }
+
+    if (movements.length > 0) {
+      stmts.push(
+        db.prepare('DELETE FROM stock_movements WHERE reference_id = ?').bind(order.order_code)
+      );
+    }
+
+    stmts.push(
+      db.prepare('DELETE FROM cashbook_transactions WHERE reference_id = ?').bind(order.order_code)
+    );
+
+    if (order.customer_id) {
+      if (
+        order.order_type === 'sale' &&
+        (movements.length > 0 ||
+          order.workflow_status === 'completed' ||
+          order.status === 'refunded')
+      ) {
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE customers
+               SET points = MAX(0, points + ? - ?),
+                   debt = MAX(0, debt - ?),
+                   total_spent = MAX(0, total_spent - ?),
+                   updated_at = ?
+               WHERE id = ?`
+            )
+            .bind(
+              order.points_used,
+              order.points_earned,
+              order.debt_amount,
+              order.total_amount,
+              now,
+              order.customer_id
+            )
+        );
+      } else if (order.order_type === 'return') {
+        const orig = order.original_order_id
+          ? origOrderCache.get(order.original_order_id)
+          : undefined;
+        const pointsToRestore =
+          orig && orig.total_amount > 0
+            ? Math.round((orig.points_earned * order.total_amount) / orig.total_amount)
+            : 0;
+        stmts.push(
+          db
+            .prepare(
+              `UPDATE customers
+               SET total_spent = total_spent + ?,
+                   points = points + ?,
+                   updated_at = ?
+               WHERE id = ?`
+            )
+            .bind(order.total_amount, pointsToRestore, now, order.customer_id)
+        );
+      }
+    }
+
+    if (
+      order.order_type === 'return' &&
+      order.original_order_id &&
+      !idSet.has(order.original_order_id)
+    ) {
+      stmts.push(
+        db
+          .prepare("UPDATE orders SET status = 'completed' WHERE id = ? AND status = 'refunded'")
+          .bind(order.original_order_id)
+      );
+    }
+
+    stmts.push(
+      db.prepare('DELETE FROM order_items WHERE order_id = ?').bind(order.id),
+      db.prepare('DELETE FROM orders WHERE id = ?').bind(order.id)
+    );
+  }
+
+  await db.batch(stmts);
+
+  const deletedCodes = sortedOrders.map((o) => o.order_code);
+  const previewCodes = deletedCodes.slice(0, 10).join(', ');
+  const moreSuffix = deletedCodes.length > 10 ? ` ... (+${deletedCodes.length - 10})` : '';
+  await logAudit(
+    db,
+    user,
+    'Đơn hàng',
+    'Xóa đơn hàng',
+    `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng: ${previewCodes}${moreSuffix}`
+  );
+
+  const message =
+    deletedCodes.length === 1
+      ? `Đã xóa vĩnh viễn đơn hàng ${deletedCodes[0]}.`
+      : `Đã xóa vĩnh viễn ${deletedCodes.length} đơn hàng.`;
+
+  return {
+    ok: true,
+    deleted_count: deletedCodes.length,
+    deleted_codes: deletedCodes,
+    message,
+  };
+}
+
+const bulkDeleteSchema = z.object({
+  ids: z
+    .array(z.string().min(1))
+    .min(1, 'Vui lòng chọn ít nhất 1 đơn hàng để xóa.')
+    .max(300, 'Chỉ có thể xóa tối đa 300 đơn hàng mỗi lần.'),
+});
+
+ordersRoutes.post('/bulk-delete', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => null);
+  const parsed = bulkDeleteSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { error: parsed.error.issues[0]?.message ?? 'Danh sách đơn hàng không hợp lệ.' },
+      400
+    );
+  }
+  const result = await deleteOrders(c.env.DB, parsed.data.ids, user);
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status);
+  }
+  return c.json({
+    deleted_count: result.deleted_count,
+    deleted_codes: result.deleted_codes,
+    message: result.message,
+  });
+});
+
+ordersRoutes.delete('/:id', requireRole('admin'), async (c) => {
+  const user = c.get('user');
+  const result = await deleteOrders(c.env.DB, [c.req.param('id')], user);
+  if (!result.ok) {
+    return c.json({ error: result.error }, result.status);
+  }
+  return c.json({
+    deleted_count: result.deleted_count,
+    deleted_codes: result.deleted_codes,
+    message: result.message,
   });
 });
 

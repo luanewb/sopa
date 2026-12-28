@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Plus,
@@ -45,7 +45,8 @@ const WORKFLOW_LABELS: Record<string, { label: string; cls: string }> = {
 };
 
 export default function OrdersPage() {
-  const { store } = useAuth();
+  const { user, store } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [searchParams] = useSearchParams();
 
   const [channel, setChannel] = useState<'all' | 'pos' | 'online'>(() =>
@@ -88,6 +89,35 @@ export default function OrdersPage() {
   const [showQtyPop, setShowQtyPop] = useState(false);
   const [showMoneyPop, setShowMoneyPop] = useState(false);
   const [msg, setMsg] = useState('');
+  const [msgType, setMsgType] = useState<'success' | 'error'>('success');
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ ids: string[]; codes: string[] } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const allSelected = orders.length > 0 && orders.every((o) => selectedIds.includes(o.id));
+  const someSelected = orders.some((o) => selectedIds.includes(o.id));
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected && !allSelected;
+    }
+  }, [allSelected, someSelected]);
+
+  function toggleSelectAll() {
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(orders.map((o) => o.id));
+    }
+  }
+
+  function toggleSelectOne(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
@@ -111,6 +141,7 @@ export default function OrdersPage() {
         summary: typeof summary;
       }>(`/api/orders?${qs.toString()}`);
       setOrders(res.orders);
+      setSelectedIds([]);
       setTotal(res.total);
       setSummary(res.summary);
     } catch {
@@ -143,6 +174,7 @@ export default function OrdersPage() {
       setSelectedOrder(res.order);
       setNoteDraft(res.order.notes || '');
     } catch (err) {
+      setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Không tải được chi tiết đơn.');
     }
   }
@@ -180,6 +212,7 @@ export default function OrdersPage() {
       if (selectedOrder?.id === id) setSelectedOrder(res.order);
       void loadOrders();
     } catch (err) {
+      setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Lỗi cập nhật trạng thái.');
     }
   }
@@ -192,9 +225,11 @@ export default function OrdersPage() {
         body: JSON.stringify({ notes: noteDraft }),
       });
       setSelectedOrder(res.order);
+      setMsgType('success');
       setMsg('Đã lưu ghi chú đơn hàng.');
       setTimeout(() => setMsg(''), 2500);
     } catch (err) {
+      setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Lỗi lưu ghi chú.');
     }
   }
@@ -206,10 +241,47 @@ export default function OrdersPage() {
         { method: 'POST' }
       );
       if (selectedOrder?.id === id) setSelectedOrder(res.order);
+      setMsgType('success');
       setMsg(res.message);
       void loadOrders();
     } catch (err) {
+      setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Lỗi xuất HĐĐT.');
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget || deleteTarget.ids.length === 0) return;
+    setDeleting(true);
+    try {
+      const res =
+        deleteTarget.ids.length === 1
+          ? await apiFetch<{ message: string }>(`/api/orders/${deleteTarget.ids[0]}`, {
+              method: 'DELETE',
+            })
+          : await apiFetch<{ message: string }>('/api/orders/bulk-delete', {
+              method: 'POST',
+              body: JSON.stringify({ ids: deleteTarget.ids }),
+            });
+      const deletedSet = new Set(deleteTarget.ids);
+      setDeleteTarget(null);
+      setSelectedIds([]);
+      if (selectedOrder && deletedSet.has(selectedOrder.id)) {
+        setSelectedOrder(null);
+      }
+      if (expandedId && deletedSet.has(expandedId)) {
+        setExpandedId(null);
+        setExpandedDetail(null);
+      }
+      setMsgType('success');
+      setMsg(res.message);
+      await loadOrders();
+    } catch (err) {
+      setMsgType('error');
+      setMsg(err instanceof ApiError ? err.message : 'Không thể xóa đơn hàng.');
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -232,6 +304,7 @@ export default function OrdersPage() {
       .filter(([, qty]) => qty > 0)
       .map(([order_item_id, quantity]) => ({ order_item_id, quantity }));
     if (items.length === 0) {
+      setMsgType('error');
       setMsg('Vui lòng nhập số lượng trả cho ít nhất 1 mặt hàng.');
       return;
     }
@@ -246,9 +319,11 @@ export default function OrdersPage() {
       setReturnModalOrder(null);
       setSelectedOrder(null);
       setPrintOrder(res.order);
+      setMsgType('success');
       setMsg(res.message);
       void loadOrders();
     } catch (err) {
+      setMsgType('error');
       setMsg(err instanceof ApiError ? err.message : 'Lỗi tạo phiếu trả hàng.');
     }
   }
@@ -270,6 +345,50 @@ export default function OrdersPage() {
       'DonHang'
     );
   }
+
+  const deleteModal = deleteTarget ? (
+    <SunoModal
+      title="Xác nhận xóa đơn hàng"
+      onClose={() => {
+        if (!deleting) setDeleteTarget(null);
+      }}
+      maxWidth="max-w-md"
+      footer={
+        <>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => setDeleteTarget(null)}
+            className="suno-btn suno-btn-default"
+          >
+            Hủy
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => void handleConfirmDelete()}
+            className="suno-btn suno-btn-danger"
+          >
+            {deleting ? 'Đang xóa...' : 'Xóa vĩnh viễn'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-2 text-[13px] text-[#333]">
+        <p>
+          Bạn có chắc muốn xóa vĩnh viễn <strong>{deleteTarget.ids.length}</strong> đơn hàng sau?
+        </p>
+        <div className="p-2 bg-[#f9f9f9] border border-[#e5e5e5] rounded-[2px] text-[12.5px] font-medium text-[#428bca] break-words">
+          {deleteTarget.codes.slice(0, 10).join(', ')}
+          {deleteTarget.codes.length > 10 && ` và ${deleteTarget.codes.length - 10} đơn khác`}
+        </div>
+        <p className="text-[#a94442] text-[12.5px]">
+          Thao tác này không thể hoàn tác. Hệ thống sẽ hoàn lại tồn kho, xóa phiếu thu/chi liên quan
+          và tính lại công nợ/điểm tích lũy của khách hàng.
+        </p>
+      </div>
+    </SunoModal>
+  ) : null;
 
   // ===== 2-COLUMN ORDER DETAIL VIEW (Suno #/order/edit/{id}) =====
   if (selectedOrder) {
@@ -316,6 +435,17 @@ export default function OrdersPage() {
             >
               <Printer className="w-3.5 h-3.5" /> In đơn hàng
             </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteTarget({ ids: [selectedOrder.id], codes: [selectedOrder.order_code] })
+                }
+                className="suno-btn suno-btn-danger"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Xóa đơn hàng
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSelectedOrder(null)}
@@ -327,7 +457,13 @@ export default function OrdersPage() {
         </div>
 
         {msg && (
-          <div className="p-2 bg-[#dff0d8] border border-[#d6e9c6] text-[#3c763d] text-[13px] rounded-[2px]">
+          <div
+            className={`p-2 border text-[13px] rounded-[2px] ${
+              msgType === 'error'
+                ? 'bg-[#f2dede] border-[#ebccd1] text-[#a94442]'
+                : 'bg-[#dff0d8] border-[#d6e9c6] text-[#3c763d]'
+            }`}
+          >
             {msg}
           </div>
         )}
@@ -552,6 +688,7 @@ export default function OrdersPage() {
         {printOrder && (
           <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
         )}
+        {deleteModal}
       </div>
     );
   }
@@ -586,6 +723,21 @@ export default function OrdersPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {isAdmin && selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const picked = orders.filter((o) => selectedIds.includes(o.id));
+                setDeleteTarget({
+                  ids: picked.map((o) => o.id),
+                  codes: picked.map((o) => o.order_code),
+                });
+              }}
+              className="suno-btn suno-btn-danger"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Xóa đơn đã chọn ({selectedIds.length})
+            </button>
+          )}
           <button
             type="button"
             onClick={() => window.open('/pos', '_blank', 'noopener,noreferrer')}
@@ -658,7 +810,13 @@ export default function OrdersPage() {
       </div>
 
       {msg && (
-        <div className="p-2 bg-[#fcf8e3] border border-[#faebcc] text-[#8a6d3b] text-[13px] rounded-[2px]">
+        <div
+          className={`p-2 border text-[13px] rounded-[2px] ${
+            msgType === 'error'
+              ? 'bg-[#f2dede] border-[#ebccd1] text-[#a94442]'
+              : 'bg-[#fcf8e3] border-[#faebcc] text-[#8a6d3b]'
+          }`}
+        >
           {msg}
         </div>
       )}
@@ -670,7 +828,15 @@ export default function OrdersPage() {
             <tr>
               <th className="w-8 text-center" />
               <th className="w-8 text-center">
-                <input type="checkbox" />
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  checked={allSelected}
+                  disabled={orders.length === 0}
+                  onChange={toggleSelectAll}
+                  aria-label="Chọn tất cả đơn hàng"
+                  className="cursor-pointer"
+                />
               </th>
               <th>Mã phiếu</th>
               <th>Ngày bán</th>
@@ -733,13 +899,14 @@ export default function OrdersPage() {
             ) : (
               orders.map((o) => {
                 const isExp = expandedId === o.id;
+                const isSelected = selectedIds.includes(o.id);
                 const wf =
                   o.status === 'cancelled'
                     ? WORKFLOW_LABELS.cancelled
                     : WORKFLOW_LABELS[o.workflow_status ?? 'completed'] ?? WORKFLOW_LABELS.completed;
                 return (
                   <Fragment key={o.id}>
-                    <tr>
+                    <tr className={isSelected ? '!bg-[#eef5fb]' : undefined}>
                       <td className="text-center">
                         <button
                           type="button"
@@ -751,7 +918,13 @@ export default function OrdersPage() {
                         </button>
                       </td>
                       <td className="text-center">
-                        <input type="checkbox" />
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(o.id)}
+                          aria-label={`Chọn đơn ${o.order_code}`}
+                          className="cursor-pointer"
+                        />
                       </td>
                       <td>
                         <button
@@ -803,18 +976,18 @@ export default function OrdersPage() {
                           >
                             <Printer className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (confirm(`Đánh dấu hủy đơn ${o.order_code}?`)) {
-                                void handleUpdateStatus(o.id, 'cancelled');
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({ ids: [o.id], codes: [o.order_code] })
                               }
-                            }}
-                            className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
-                            title="Hủy đơn"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                              className="text-[#dd5a43] hover:opacity-75 cursor-pointer"
+                              title="Xóa đơn hàng"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -930,6 +1103,7 @@ export default function OrdersPage() {
       {printOrder && (
         <ReceiptPrintModal order={printOrder} onClose={() => setPrintOrder(null)} />
       )}
+      {deleteModal}
     </div>
   );
 }
