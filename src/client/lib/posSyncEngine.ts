@@ -340,6 +340,8 @@ interface SyncMetaResponse {
   categories: Category[];
   promotions: Promotion[];
   store: StoreSettings | null;
+  latest_product_updated_at?: string | null;
+  latest_customer_updated_at?: string | null;
 }
 
 interface SyncProductsResponse {
@@ -347,6 +349,8 @@ interface SyncProductsResponse {
   removed_ids: string[];
   has_more: boolean;
   next_after_id: string | null;
+  next_after_rowid?: number | null;
+  next_after_updated_at?: string | null;
   server_time: string;
 }
 
@@ -354,6 +358,8 @@ interface SyncCustomersResponse {
   customers: Customer[];
   has_more: boolean;
   next_after_id: string | null;
+  next_after_rowid?: number | null;
+  next_after_updated_at?: string | null;
   server_time: string;
 }
 
@@ -398,44 +404,74 @@ export function syncCatalogFromServer(options?: {
       }
     }
 
-    // Fetch products paginated by cursor
+    const needProductsSync =
+      mode === 'full' ||
+      !sinceParam ||
+      !('latest_product_updated_at' in metaRes) ||
+      Boolean(metaRes.latest_product_updated_at && metaRes.latest_product_updated_at >= sinceParam);
+
+    const needCustomersSync =
+      mode === 'full' ||
+      !sinceParam ||
+      !('latest_customer_updated_at' in metaRes) ||
+      Boolean(
+        metaRes.latest_customer_updated_at && metaRes.latest_customer_updated_at >= sinceParam
+      );
+
+    // Fetch products paginated by keyset cursor (rowid / updated_at, rowid)
     const allProducts: ProductWithUnits[] = [];
     const allRemovedIds: string[] = [];
-    let afterProductId: string | null = null;
-    for (let safety = 0; safety < 200; safety++) {
-      const qs = new URLSearchParams({ limit: '400' });
-      if (sinceParam) qs.set('since', sinceParam);
-      if (afterProductId) qs.set('after_id', afterProductId);
-      const res = await apiFetch<SyncProductsResponse>(`/api/pos/sync/products?${qs.toString()}`);
-      allProducts.push(...res.products);
-      allRemovedIds.push(...res.removed_ids);
-      if (!res.has_more || !res.next_after_id) break;
-      afterProductId = res.next_after_id;
+    if (needProductsSync) {
+      let afterProductRowid: number | null = null;
+      let afterProductUpdatedAt: string | null = null;
+      for (let safety = 0; safety < 200; safety++) {
+        const qs = new URLSearchParams({ limit: '1000' });
+        if (sinceParam) qs.set('since', sinceParam);
+        if (afterProductRowid !== null) qs.set('after_rowid', String(afterProductRowid));
+        if (sinceParam && afterProductUpdatedAt) {
+          qs.set('after_updated_at', afterProductUpdatedAt);
+        }
+        const res = await apiFetch<SyncProductsResponse>(`/api/pos/sync/products?${qs.toString()}`);
+        allProducts.push(...res.products);
+        allRemovedIds.push(...res.removed_ids);
+        if (!res.has_more || !res.next_after_rowid) break;
+        afterProductRowid = res.next_after_rowid;
+        afterProductUpdatedAt = res.next_after_updated_at ?? null;
+      }
+
+      if (mode === 'full') {
+        await replaceAllCachedProducts(allProducts);
+      } else if (allProducts.length > 0 || allRemovedIds.length > 0) {
+        await upsertCachedProducts(allProducts, allRemovedIds);
+      }
     }
 
-    if (mode === 'full') {
-      await replaceAllCachedProducts(allProducts);
-    } else {
-      await upsertCachedProducts(allProducts, allRemovedIds);
-    }
-
-    // Fetch customers paginated by cursor
+    // Fetch customers paginated by keyset cursor (rowid / updated_at, rowid)
     const allCustomers: Customer[] = [];
-    let afterCustomerId: string | null = null;
-    for (let safety = 0; safety < 200; safety++) {
-      const qs = new URLSearchParams({ limit: '500' });
-      if (sinceParam) qs.set('since', sinceParam);
-      if (afterCustomerId) qs.set('after_id', afterCustomerId);
-      const res = await apiFetch<SyncCustomersResponse>(`/api/pos/sync/customers?${qs.toString()}`);
-      allCustomers.push(...res.customers);
-      if (!res.has_more || !res.next_after_id) break;
-      afterCustomerId = res.next_after_id;
-    }
+    if (needCustomersSync) {
+      let afterCustomerRowid: number | null = null;
+      let afterCustomerUpdatedAt: string | null = null;
+      for (let safety = 0; safety < 200; safety++) {
+        const qs = new URLSearchParams({ limit: '1000' });
+        if (sinceParam) qs.set('since', sinceParam);
+        if (afterCustomerRowid !== null) qs.set('after_rowid', String(afterCustomerRowid));
+        if (sinceParam && afterCustomerUpdatedAt) {
+          qs.set('after_updated_at', afterCustomerUpdatedAt);
+        }
+        const res = await apiFetch<SyncCustomersResponse>(
+          `/api/pos/sync/customers?${qs.toString()}`
+        );
+        allCustomers.push(...res.customers);
+        if (!res.has_more || !res.next_after_rowid) break;
+        afterCustomerRowid = res.next_after_rowid;
+        afterCustomerUpdatedAt = res.next_after_updated_at ?? null;
+      }
 
-    if (mode === 'full') {
-      await replaceAllCachedCustomers(allCustomers);
-    } else {
-      await upsertCachedCustomers(allCustomers);
+      if (mode === 'full') {
+        await replaceAllCachedCustomers(allCustomers);
+      } else if (allCustomers.length > 0) {
+        await upsertCachedCustomers(allCustomers);
+      }
     }
 
     const syncedAt = new Date().toISOString();

@@ -34,7 +34,7 @@ async function attachUnits(
   const ids = products.map((p) => p.id);
   const unitsByProduct = new Map<string, ProductUnit[]>();
 
-  const chunkSize = 80;
+  const chunkSize = 90;
   for (let i = 0; i < ids.length; i += chunkSize) {
     const chunk = ids.slice(i, i + chunkSize);
     const placeholders = chunk.map(() => '?').join(',');
@@ -79,7 +79,7 @@ posSyncRoutes.get('/sync/meta', async (c) => {
   const serverTime = new Date().toISOString();
   const todayVn = getVietnamDateKey();
 
-  const [catRes, promoRes, store] = await Promise.all([
+  const [catRes, promoRes, store, latestProdRow, latestCustRow] = await Promise.all([
     c.env.DB.prepare(
       `SELECT id, name, description, parent_id, sort_order, product_count, created_at
        FROM categories
@@ -95,6 +95,12 @@ posSyncRoutes.get('/sync/meta', async (c) => {
       .bind(todayVn, todayVn)
       .all<Promotion>(),
     getStoreForRole(c.env.DB, user.role),
+    c.env.DB.prepare('SELECT updated_at FROM products ORDER BY updated_at DESC LIMIT 1').first<{
+      updated_at: string;
+    }>(),
+    c.env.DB.prepare('SELECT updated_at FROM customers ORDER BY updated_at DESC LIMIT 1').first<{
+      updated_at: string;
+    }>(),
   ]);
 
   return c.json({
@@ -102,33 +108,22 @@ posSyncRoutes.get('/sync/meta', async (c) => {
     categories: catRes.results,
     promotions: promoRes.results,
     store,
+    latest_product_updated_at: latestProdRow?.updated_at ?? null,
+    latest_customer_updated_at: latestCustRow?.updated_at ?? null,
   });
 });
 
 posSyncRoutes.get('/sync/products', async (c) => {
   const user = c.get('user');
   const since = (c.req.query('since') ?? '').trim();
+  const afterRowidRaw = Number(c.req.query('after_rowid') ?? 0);
+  let afterRowid = Number.isInteger(afterRowidRaw) && afterRowidRaw > 0 ? afterRowidRaw : 0;
+  const afterUpdatedAt = (c.req.query('after_updated_at') ?? '').trim();
   const afterId = (c.req.query('after_id') ?? '').trim();
-  const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 400) || 400));
+  const limit = Math.min(1000, Math.max(1, Number(c.req.query('limit') ?? 1000) || 1000));
   const serverTime = new Date().toISOString();
 
-  const where: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (since) {
-    where.push('p.updated_at >= ?');
-    params.push(since);
-  } else {
-    where.push('p.is_active = 1');
-  }
-
-  if (afterId) {
-    where.push('p.id > ?');
-    params.push(afterId);
-  }
-
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const selectCols = `p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
+  const selectCols = `p.rowid as _rowid, p.id, p.sku, p.name, p.category_id, c.name as category_name, p.brand,
             p.base_unit, p.cost_price, p.vat_rate, p.min_stock, p.max_stock,
             p.allow_negative_stock, p.show_on_pos, p.image_url, p.last_sold_at,
             p.track_batch, p.is_active, p.notes,
@@ -137,28 +132,72 @@ posSyncRoutes.get('/sync/products', async (c) => {
             p.created_at, p.updated_at,
             p.stock_qty as total_stock`;
 
-  const { results } = await c.env.DB.prepare(
-    `SELECT ${selectCols}
-     FROM products p
-     LEFT JOIN categories c ON c.id = p.category_id
-     ${whereClause}
-     ORDER BY p.id ASC
-     LIMIT ?`
-  )
-    .bind(...params, limit + 1)
-    .all<Omit<ProductWithUnits, 'units'>>();
+  type ProductSyncRow = Omit<ProductWithUnits, 'units'> & { _rowid: number };
+
+  let sql: string;
+  let params: (string | number)[];
+
+  if (since) {
+    if (afterUpdatedAt && afterRowid > 0) {
+      sql = `SELECT ${selectCols}
+             FROM products p
+             LEFT JOIN categories c ON c.id = p.category_id
+             WHERE (p.updated_at, p.rowid) > (?, ?)
+             ORDER BY p.updated_at ASC, p.rowid ASC
+             LIMIT ?`;
+      params = [afterUpdatedAt, afterRowid, limit + 1];
+    } else {
+      sql = `SELECT ${selectCols}
+             FROM products p
+             LEFT JOIN categories c ON c.id = p.category_id
+             WHERE p.updated_at >= ?
+             ORDER BY p.updated_at ASC, p.rowid ASC
+             LIMIT ?`;
+      params = [since, limit + 1];
+    }
+  } else {
+    if (afterRowid === 0 && afterId) {
+      const legacy = await c.env.DB.prepare('SELECT rowid FROM products WHERE id = ?')
+        .bind(afterId)
+        .first<{ rowid: number }>();
+      if (legacy?.rowid) {
+        afterRowid = legacy.rowid;
+      }
+    }
+    if (afterRowid > 0) {
+      sql = `SELECT ${selectCols}
+             FROM products p
+             LEFT JOIN categories c ON c.id = p.category_id
+             WHERE p.rowid > ?
+             ORDER BY p.rowid ASC
+             LIMIT ?`;
+      params = [afterRowid, limit + 1];
+    } else {
+      sql = `SELECT ${selectCols}
+             FROM products p
+             LEFT JOIN categories c ON c.id = p.category_id
+             ORDER BY p.rowid ASC
+             LIMIT ?`;
+      params = [limit + 1];
+    }
+  }
+
+  const { results } = await c.env.DB.prepare(sql)
+    .bind(...params)
+    .all<ProductSyncRow>();
 
   const hasMore = results.length > limit;
   const pageRows = hasMore ? results.slice(0, limit) : results;
-  const nextAfterId = hasMore && pageRows.length > 0 ? pageRows[pageRows.length - 1].id : null;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
 
   const activeRows: Omit<ProductWithUnits, 'units'>[] = [];
   const removedIds: string[] = [];
   for (const row of pageRows) {
-    if (row.is_active === 1) {
-      activeRows.push(row);
+    const { _rowid: _ignored, ...cleanRow } = row;
+    if (cleanRow.is_active === 1) {
+      activeRows.push(cleanRow);
     } else {
-      removedIds.push(row.id);
+      removedIds.push(cleanRow.id);
     }
   }
 
@@ -168,49 +207,87 @@ posSyncRoutes.get('/sync/products', async (c) => {
     products,
     removed_ids: removedIds,
     has_more: hasMore,
-    next_after_id: nextAfterId,
+    next_after_id: hasMore && lastRow ? lastRow.id : null,
+    next_after_rowid: hasMore && lastRow ? lastRow._rowid : null,
+    next_after_updated_at: hasMore && lastRow ? lastRow.updated_at : null,
     server_time: serverTime,
   });
 });
 
 posSyncRoutes.get('/sync/customers', async (c) => {
   const since = (c.req.query('since') ?? '').trim();
+  const afterRowidRaw = Number(c.req.query('after_rowid') ?? 0);
+  let afterRowid = Number.isInteger(afterRowidRaw) && afterRowidRaw > 0 ? afterRowidRaw : 0;
+  const afterUpdatedAt = (c.req.query('after_updated_at') ?? '').trim();
   const afterId = (c.req.query('after_id') ?? '').trim();
-  const limit = Math.min(500, Math.max(1, Number(c.req.query('limit') ?? 500) || 500));
+  const limit = Math.min(1000, Math.max(1, Number(c.req.query('limit') ?? 1000) || 1000));
   const serverTime = new Date().toISOString();
 
-  const where: string[] = [];
-  const params: (string | number)[] = [];
+  type CustomerSyncRow = Customer & { _rowid: number };
+
+  let sql: string;
+  let params: (string | number)[];
 
   if (since) {
-    where.push('c.updated_at >= ?');
-    params.push(since);
-  }
-  if (afterId) {
-    where.push('c.id > ?');
-    params.push(afterId);
+    if (afterUpdatedAt && afterRowid > 0) {
+      sql = `SELECT c.rowid as _rowid, c.*, cg.name as group_name
+             FROM customers c
+             LEFT JOIN customer_groups cg ON cg.id = c.group_id
+             WHERE (c.updated_at, c.rowid) > (?, ?)
+             ORDER BY c.updated_at ASC, c.rowid ASC
+             LIMIT ?`;
+      params = [afterUpdatedAt, afterRowid, limit + 1];
+    } else {
+      sql = `SELECT c.rowid as _rowid, c.*, cg.name as group_name
+             FROM customers c
+             LEFT JOIN customer_groups cg ON cg.id = c.group_id
+             WHERE c.updated_at >= ?
+             ORDER BY c.updated_at ASC, c.rowid ASC
+             LIMIT ?`;
+      params = [since, limit + 1];
+    }
+  } else {
+    if (afterRowid === 0 && afterId) {
+      const legacy = await c.env.DB.prepare('SELECT rowid FROM customers WHERE id = ?')
+        .bind(afterId)
+        .first<{ rowid: number }>();
+      if (legacy?.rowid) {
+        afterRowid = legacy.rowid;
+      }
+    }
+    if (afterRowid > 0) {
+      sql = `SELECT c.rowid as _rowid, c.*, cg.name as group_name
+             FROM customers c
+             LEFT JOIN customer_groups cg ON cg.id = c.group_id
+             WHERE c.rowid > ?
+             ORDER BY c.rowid ASC
+             LIMIT ?`;
+      params = [afterRowid, limit + 1];
+    } else {
+      sql = `SELECT c.rowid as _rowid, c.*, cg.name as group_name
+             FROM customers c
+             LEFT JOIN customer_groups cg ON cg.id = c.group_id
+             ORDER BY c.rowid ASC
+             LIMIT ?`;
+      params = [limit + 1];
+    }
   }
 
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const { results } = await c.env.DB.prepare(
-    `SELECT c.*, cg.name as group_name
-     FROM customers c
-     LEFT JOIN customer_groups cg ON cg.id = c.group_id
-     ${whereClause}
-     ORDER BY c.id ASC
-     LIMIT ?`
-  )
-    .bind(...params, limit + 1)
-    .all<Customer>();
+  const { results } = await c.env.DB.prepare(sql)
+    .bind(...params)
+    .all<CustomerSyncRow>();
 
   const hasMore = results.length > limit;
   const pageRows = hasMore ? results.slice(0, limit) : results;
-  const nextAfterId = hasMore && pageRows.length > 0 ? pageRows[pageRows.length - 1].id : null;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+  const customers: Customer[] = pageRows.map(({ _rowid: _ignored, ...rest }) => rest);
 
   return c.json({
-    customers: pageRows,
+    customers,
     has_more: hasMore,
-    next_after_id: nextAfterId,
+    next_after_id: hasMore && lastRow ? lastRow.id : null,
+    next_after_rowid: hasMore && lastRow ? lastRow._rowid : null,
+    next_after_updated_at: hasMore && lastRow ? lastRow.updated_at : null,
     server_time: serverTime,
   });
 });

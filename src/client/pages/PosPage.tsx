@@ -579,7 +579,7 @@ export default function PosPage() {
       if (document.visibilityState !== 'visible') return;
       if (!isOnlineRef.current) return;
       const lastMs = lastSyncedAtRef.current ? new Date(lastSyncedAtRef.current).getTime() : 0;
-      if (Date.now() - lastMs > 60_000) {
+      if (Date.now() - lastMs > 5 * 60_000) {
         void runCatalogSyncRef.current({ silent: true });
       }
       if (offlineOrdersCountRef.current > 0) {
@@ -610,12 +610,12 @@ export default function PosPage() {
       }
     }, 20_000);
 
-    // Every 5 min while online: delta-sync catalog so prices/stock stay fresh
+    // Every 15 min while online: delta-sync catalog so prices/stock stay fresh
     const deltaTimer = setInterval(() => {
       if (isOnlineRef.current && document.visibilityState === 'visible') {
         void runCatalogSyncRef.current({ silent: true });
       }
-    }, 5 * 60_000);
+    }, 15 * 60_000);
 
     return () => {
       window.removeEventListener('offline', handleOffline);

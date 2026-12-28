@@ -10,6 +10,7 @@ import {
   PlayCircle,
   Rss,
   AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import type { DashboardSummary } from '../../shared/types';
 import { useAuth } from '../context/AuthContext';
@@ -134,11 +135,13 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const loadSummary = useCallback(async (p: PeriodKey) => {
+  const loadSummary = useCallback(async (p: PeriodKey, refresh = false) => {
     setLoading(true);
     setError('');
     try {
-      const res = await apiFetch<DashboardSummary>(`/api/dashboard/summary?period=${p}`);
+      const res = await apiFetch<DashboardSummary>(
+        `/api/dashboard/summary?period=${p}${refresh ? '&refresh=1' : ''}`
+      );
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tải được dữ liệu tổng quan.');
@@ -165,9 +168,21 @@ export default function DashboardPage() {
     <div className="space-y-4">
       {/* Section Heading */}
       <div>
-        <div className="suno-dashboard-title">
-          <BarChart2 className="w-[18px] h-[18px]" />
-          <span>Hoạt động hôm nay</span>
+        <div className="suno-dashboard-title flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BarChart2 className="w-[18px] h-[18px]" />
+            <span>Hoạt động hôm nay</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSummary(period, true)}
+            disabled={loading}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[12px] font-normal bg-white border border-[#cccccc] rounded-[2px] text-[#333333] hover:bg-[#f5f5f5] disabled:opacity-60 cursor-pointer"
+            title="Tính lại số liệu tổng quan"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>Làm mới</span>
+          </button>
         </div>
 
         {error && (

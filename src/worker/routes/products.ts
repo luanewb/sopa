@@ -275,12 +275,11 @@ const quickMaterialSchema = z.object({
 });
 
 productsRoutes.get('/brands', requireAuth, async (c) => {
-  const [mfrRes, brandRes] = await Promise.all([
-    c.env.DB.prepare('SELECT name FROM manufacturers ORDER BY name COLLATE NOCASE ASC LIMIT 300').all<{ name: string }>(),
-    c.env.DB.prepare("SELECT DISTINCT brand as name FROM products WHERE TRIM(brand) != '' ORDER BY brand COLLATE NOCASE ASC LIMIT 300").all<{ name: string }>(),
-  ]);
+  const mfrRes = await c.env.DB.prepare(
+    'SELECT name FROM manufacturers ORDER BY name COLLATE NOCASE ASC LIMIT 300'
+  ).all<{ name: string }>();
   const set = new Map<string, string>();
-  for (const r of [...mfrRes.results, ...brandRes.results]) {
+  for (const r of mfrRes.results) {
     const trimmed = r.name.trim();
     if (!trimmed) continue;
     const key = trimmed.toLowerCase();

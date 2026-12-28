@@ -5,6 +5,136 @@ import { requireAuth, type AppEnv } from '../middleware/auth';
 
 const dashboardRoutes = new Hono<AppEnv>();
 
+interface CatalogHealthSnapshot {
+  today_vn: string;
+  slow_moving_days: number;
+  latest_product_updated_at: string;
+  cached_at: string;
+  out_of_stock_count: number;
+  low_stock_only_count: number;
+  over_stock_count: number;
+  slow_moving_count: number;
+  no_cost_count: number;
+  uncategorized_count: number;
+  no_sell_count: number;
+}
+
+const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
+let memoryCatalogHealthCache: CatalogHealthSnapshot | null = null;
+
+function isValidCatalogHealthSnapshot(val: unknown): val is CatalogHealthSnapshot {
+  if (!val || typeof val !== 'object') return false;
+  const o = val as Record<string, unknown>;
+  return (
+    typeof o.today_vn === 'string' &&
+    typeof o.slow_moving_days === 'number' &&
+    typeof o.latest_product_updated_at === 'string' &&
+    typeof o.cached_at === 'string' &&
+    typeof o.out_of_stock_count === 'number' &&
+    typeof o.low_stock_only_count === 'number' &&
+    typeof o.over_stock_count === 'number' &&
+    typeof o.slow_moving_count === 'number' &&
+    typeof o.no_cost_count === 'number' &&
+    typeof o.uncategorized_count === 'number' &&
+    typeof o.no_sell_count === 'number'
+  );
+}
+
+async function getCatalogHealth(
+  db: D1Database,
+  opts: {
+    todayVn: string;
+    slowMovingDays: number;
+    slowCutoffIso: string;
+    latestProductUpdatedAt: string;
+    forceRefresh: boolean;
+  }
+): Promise<CatalogHealthSnapshot> {
+  if (!opts.forceRefresh) {
+    let candidate: CatalogHealthSnapshot | null = memoryCatalogHealthCache;
+    if (!candidate) {
+      try {
+        const row = await db
+          .prepare('SELECT dashboard_cache_json FROM store_stats WHERE id = 1')
+          .first<{ dashboard_cache_json?: string }>();
+        if (row?.dashboard_cache_json) {
+          const parsed: unknown = JSON.parse(row.dashboard_cache_json);
+          if (isValidCatalogHealthSnapshot(parsed)) {
+            candidate = parsed;
+          }
+        }
+      } catch {
+        // Ignore missing column or malformed JSON before migration 0007 is applied
+      }
+    }
+
+    if (
+      candidate &&
+      candidate.today_vn === opts.todayVn &&
+      candidate.slow_moving_days === opts.slowMovingDays
+    ) {
+      const ageMs = Date.now() - Date.parse(candidate.cached_at);
+      if (
+        candidate.latest_product_updated_at === opts.latestProductUpdatedAt ||
+        (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < CATALOG_CACHE_TTL_MS)
+      ) {
+        memoryCatalogHealthCache = candidate;
+        return candidate;
+      }
+    }
+  }
+
+  const row = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN p.stock_qty <= 0 THEN 1 ELSE 0 END) as out_of_stock_count,
+         SUM(CASE WHEN p.stock_qty > 0 AND p.stock_qty <= p.min_stock THEN 1 ELSE 0 END) as low_stock_only_count,
+         SUM(CASE WHEN p.max_stock > 0 AND p.stock_qty > p.max_stock THEN 1 ELSE 0 END) as over_stock_count,
+         SUM(CASE WHEN p.stock_qty > 0 AND (p.last_sold_at IS NULL OR p.last_sold_at < ?) AND p.created_at < ? THEN 1 ELSE 0 END) as slow_moving_count,
+         SUM(CASE WHEN p.cost_price <= 0 THEN 1 ELSE 0 END) as no_cost_count,
+         SUM(CASE WHEN p.category_id IS NULL THEN 1 ELSE 0 END) as uncategorized_count,
+         SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM product_units pu WHERE pu.product_id = p.id AND pu.sell_price > 0) THEN 1 ELSE 0 END) as no_sell_count
+       FROM products p
+       WHERE p.is_active = 1`
+    )
+    .bind(opts.slowCutoffIso, opts.slowCutoffIso)
+    .first<{
+      out_of_stock_count: number | null;
+      low_stock_only_count: number | null;
+      over_stock_count: number | null;
+      slow_moving_count: number | null;
+      no_cost_count: number | null;
+      uncategorized_count: number | null;
+      no_sell_count: number | null;
+    }>();
+
+  const snapshot: CatalogHealthSnapshot = {
+    today_vn: opts.todayVn,
+    slow_moving_days: opts.slowMovingDays,
+    latest_product_updated_at: opts.latestProductUpdatedAt,
+    cached_at: new Date().toISOString(),
+    out_of_stock_count: row?.out_of_stock_count ?? 0,
+    low_stock_only_count: row?.low_stock_only_count ?? 0,
+    over_stock_count: row?.over_stock_count ?? 0,
+    slow_moving_count: row?.slow_moving_count ?? 0,
+    no_cost_count: row?.no_cost_count ?? 0,
+    uncategorized_count: row?.uncategorized_count ?? 0,
+    no_sell_count: row?.no_sell_count ?? 0,
+  };
+
+  memoryCatalogHealthCache = snapshot;
+  try {
+    await db
+      .prepare('UPDATE store_stats SET dashboard_cache_json = ? WHERE id = 1')
+      .bind(JSON.stringify(snapshot))
+      .run();
+  } catch {
+    // Ignore missing column before migration 0007 is applied remotely
+  }
+
+  return snapshot;
+}
+
 function shiftDateKey(dateKey: string, deltaDays: number): string {
   const [y, m, d] = dateKey.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
@@ -91,11 +221,16 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
     // ignore malformed json
   }
   const slowCutoffIso = getVietnamDayRangeUtc(shiftDateKey(todayVn, -slowMovingDays)).startIso;
+  const forceRefresh = c.req.query('refresh') === '1';
+
+  const latestProdRow = await c.env.DB.prepare(
+    'SELECT updated_at FROM products ORDER BY updated_at DESC LIMIT 1'
+  ).first<{ updated_at: string }>();
+  const latestProductUpdatedAt = latestProdRow?.updated_at ?? '';
 
   const [
     statsRow,
-    warehouseStatsRow,
-    productQualityRow,
+    catalogHealth,
     expiringRow,
     catRow,
     custRow,
@@ -111,34 +246,13 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
     c.env.DB.prepare(
       'SELECT active_products_count, low_stock_products_count FROM store_stats WHERE id = 1'
     ).first<{ active_products_count: number; low_stock_products_count: number }>(),
-    c.env.DB.prepare(
-      `SELECT
-         SUM(CASE WHEN stock_qty <= 0 THEN 1 ELSE 0 END) as out_of_stock_count,
-         SUM(CASE WHEN stock_qty > 0 AND stock_qty <= min_stock THEN 1 ELSE 0 END) as low_stock_only_count,
-         SUM(CASE WHEN max_stock > 0 AND stock_qty > max_stock THEN 1 ELSE 0 END) as over_stock_count,
-         SUM(CASE WHEN stock_qty > 0 AND (last_sold_at IS NULL OR last_sold_at < ?) AND created_at < ? THEN 1 ELSE 0 END) as slow_moving_count
-       FROM products
-       WHERE is_active = 1`
-    )
-      .bind(slowCutoffIso, slowCutoffIso)
-      .first<{
-        out_of_stock_count: number | null;
-        low_stock_only_count: number | null;
-        over_stock_count: number | null;
-        slow_moving_count: number | null;
-      }>(),
-    c.env.DB.prepare(
-      `SELECT
-         SUM(CASE WHEN p.cost_price <= 0 THEN 1 ELSE 0 END) as no_cost_count,
-         SUM(CASE WHEN p.category_id IS NULL THEN 1 ELSE 0 END) as uncategorized_count,
-         SUM(CASE WHEN COALESCE((SELECT MAX(pu.sell_price) FROM product_units pu WHERE pu.product_id = p.id), 0) <= 0 THEN 1 ELSE 0 END) as no_sell_count
-       FROM products p
-       WHERE p.is_active = 1`
-    ).first<{
-      no_cost_count: number | null;
-      uncategorized_count: number | null;
-      no_sell_count: number | null;
-    }>(),
+    getCatalogHealth(c.env.DB, {
+      todayVn,
+      slowMovingDays,
+      slowCutoffIso,
+      latestProductUpdatedAt,
+      forceRefresh,
+    }),
     c.env.DB.prepare(
       `SELECT COUNT(*) as c FROM inventory_batches
        WHERE quantity > 0 AND expiry_date IS NOT NULL AND expiry_date <= ?`
@@ -315,13 +429,13 @@ dashboardRoutes.get('/summary', requireAuth, async (c) => {
 
   const summary: DashboardSummary = {
     total_products: statsRow?.active_products_count ?? 0,
-    low_stock_products: warehouseStatsRow?.low_stock_only_count ?? 0,
-    out_of_stock_count: warehouseStatsRow?.out_of_stock_count ?? 0,
-    over_stock_count: warehouseStatsRow?.over_stock_count ?? 0,
-    slow_moving_count: warehouseStatsRow?.slow_moving_count ?? 0,
-    no_sell_price_count: productQualityRow?.no_sell_count ?? 0,
-    no_cost_price_count: productQualityRow?.no_cost_count ?? 0,
-    uncategorized_count: productQualityRow?.uncategorized_count ?? 0,
+    low_stock_products: catalogHealth.low_stock_only_count,
+    out_of_stock_count: catalogHealth.out_of_stock_count,
+    over_stock_count: catalogHealth.over_stock_count,
+    slow_moving_count: catalogHealth.slow_moving_count,
+    no_sell_price_count: catalogHealth.no_sell_count,
+    no_cost_price_count: catalogHealth.no_cost_count,
+    uncategorized_count: catalogHealth.uncategorized_count,
     expiring_batches_count: expiringRow?.c ?? 0,
     total_categories: catRow?.c ?? 0,
     total_customers: custRow?.c ?? 0,
