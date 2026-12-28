@@ -148,6 +148,47 @@ export default function ProductSearchInput({
       abortRef.current?.abort();
       setLoading(false);
       setSearchError('');
+
+      if (autoSelectSingle && !committedRef.current && instantMatches.length > 0) {
+        const lower = trimmed.toLowerCase();
+        const exactBarcodeHits: { product: ProductWithUnits; unit: ProductUnit }[] = [];
+        if (trimmed.length >= 6) {
+          for (const product of instantMatches) {
+            const matchedUnit = product.units.find(
+              (u) => (u.barcode ?? '').trim().toLowerCase() === lower
+            );
+            if (matchedUnit) {
+              exactBarcodeHits.push({ product, unit: matchedUnit });
+            }
+          }
+        }
+
+        let target: { product: ProductWithUnits; unit: ProductUnit } | null = null;
+        let delayMs = 280;
+
+        if (exactBarcodeHits.length === 1) {
+          target = exactBarcodeHits[0];
+          delayMs = 120;
+        } else if (instantMatches.length === 1) {
+          const only = instantMatches[0];
+          const unit = resolvePreferredUnit(only, trimmed);
+          if (unit) {
+            target = { product: only, unit };
+            delayMs = 280;
+          }
+        }
+
+        if (target) {
+          const picked = target;
+          const currentReqId = ++reqIdRef.current;
+          const timer = setTimeout(() => {
+            if (currentReqId !== reqIdRef.current || committedRef.current) return;
+            commitSelection(picked.product, picked.unit, picked.unit.barcode ?? picked.product.sku);
+          }, delayMs);
+          return () => clearTimeout(timer);
+        }
+      }
+
       return;
     }
 

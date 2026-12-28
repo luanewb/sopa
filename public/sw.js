@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sopa-pos-shell-v2.0.19';
+const CACHE_NAME = 'sopa-pos-shell-v2.0.20';
 const SHELL_URLS = ['/', '/pos', '/index.html'];
 
 self.addEventListener('install', (event) => {
