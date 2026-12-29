@@ -1000,7 +1000,15 @@ inventoryRoutes.delete('/purchase-orders/:id', async (c) => {
 });
 
 inventoryRoutes.get('/batches', async (c) => {
-  const filter = (c.req.query('filter') ?? 'in_stock').trim();
+  const rawFilter = (c.req.query('filter') ?? 'in_stock').trim();
+  const filter =
+    rawFilter === 'all'
+      ? 'in_stock'
+      : rawFilter === '15'
+      ? 'expiring_15'
+      : rawFilter === '30'
+      ? 'expiring_30'
+      : rawFilter;
   const q = (c.req.query('q') ?? '').trim();
   const limit = Math.min(300, Math.max(1, Number(c.req.query('limit') ?? 100) || 100));
   const offset = Math.max(0, Number(c.req.query('offset') ?? 0) || 0);
@@ -1140,13 +1148,16 @@ inventoryRoutes.get('/batches', async (c) => {
     days_until_expiry: b.expiry_date ? daysBetweenDateKeys(todayVn, b.expiry_date.slice(0, 10)) : null,
   }));
 
+  const alerts = {
+    expired_count: alertsRow?.expired_count ?? 0,
+    expiring_15_count: alertsRow?.expiring_15_count ?? 0,
+    expiring_30_count: alertsRow?.expiring_30_count ?? 0,
+  };
+
   return c.json({
     batches: enriched,
-    alerts: {
-      expired_count: alertsRow?.expired_count ?? 0,
-      expiring_15_count: alertsRow?.expiring_15_count ?? 0,
-      expiring_30_count: alertsRow?.expiring_30_count ?? 0,
-    },
+    alerts,
+    summary: alerts,
   });
 });
 

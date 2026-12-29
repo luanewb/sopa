@@ -94,7 +94,7 @@ export default function InventoryPage() {
     expiring_15_count: 0,
     expiring_30_count: 0,
   });
-  const [batchFilter, setBatchFilter] = useState<'all' | 'expired' | '15' | '30'>('all');
+  const [batchFilter, setBatchFilter] = useState<'in_stock' | 'expired' | 'expiring_15' | 'expiring_30'>('in_stock');
   const [disposeTarget, setDisposeTarget] = useState<BatchAlertItem | null>(null);
   const [disposeQty, setDisposeQty] = useState(1);
   const [disposeReason, setDisposeReason] = useState('Hàng hết hạn sử dụng');
@@ -150,13 +150,20 @@ export default function InventoryPage() {
 
   const loadBatches = useCallback(async () => {
     try {
-      const r = await apiFetch<{ batches: BatchAlertItem[]; summary: BatchAlertSummary }>(
-        `/api/inventory/batches?filter=${batchFilter}`
-      );
-      setBatches(r.batches);
-      setBatchSummary(r.summary);
-    } catch {
-      // ignore
+      const r = await apiFetch<{
+        batches?: BatchAlertItem[];
+        alerts?: BatchAlertSummary;
+        summary?: BatchAlertSummary;
+      }>(`/api/inventory/batches?filter=${batchFilter}`);
+      setBatches(Array.isArray(r.batches) ? r.batches : []);
+      const summary = r.alerts ?? r.summary;
+      setBatchSummary({
+        expired_count: Number(summary?.expired_count ?? 0),
+        expiring_15_count: Number(summary?.expiring_15_count ?? 0),
+        expiring_30_count: Number(summary?.expiring_30_count ?? 0),
+      });
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Không thể tải danh sách lô & hạn sử dụng.');
     }
   }, [batchFilter]);
 
@@ -518,11 +525,11 @@ export default function InventoryPage() {
               <div className="text-[12.5px] opacity-90">Đã hết hạn</div>
               <div className="text-[22px] font-bold">{batchSummary.expired_count} lô</div>
             </button>
-            <button type="button" onClick={() => setBatchFilter('15')} className="p-3 bg-[#e8b110] text-white text-left rounded-[2px] cursor-pointer">
+            <button type="button" onClick={() => setBatchFilter('expiring_15')} className="p-3 bg-[#e8b110] text-white text-left rounded-[2px] cursor-pointer">
               <div className="text-[12.5px] opacity-90">Cận date ≤ 15 ngày</div>
               <div className="text-[22px] font-bold">{batchSummary.expiring_15_count} lô</div>
             </button>
-            <button type="button" onClick={() => setBatchFilter('30')} className="p-3 bg-[#6fb3e0] text-white text-left rounded-[2px] cursor-pointer">
+            <button type="button" onClick={() => setBatchFilter('expiring_30')} className="p-3 bg-[#6fb3e0] text-white text-left rounded-[2px] cursor-pointer">
               <div className="text-[12.5px] opacity-90">Cận date ≤ 30 ngày</div>
               <div className="text-[22px] font-bold">{batchSummary.expiring_30_count} lô</div>
             </button>
@@ -530,10 +537,10 @@ export default function InventoryPage() {
 
           <div className="flex items-center gap-2">
             <select value={batchFilter} onChange={(e) => setBatchFilter(e.target.value as typeof batchFilter)} className="suno-select">
-              <option value="all">Tất cả các lô còn tồn</option>
+              <option value="in_stock">Tất cả các lô còn tồn</option>
               <option value="expired">Đã hết hạn</option>
-              <option value="15">≤ 15 ngày</option>
-              <option value="30">≤ 30 ngày</option>
+              <option value="expiring_15">≤ 15 ngày</option>
+              <option value="expiring_30">≤ 30 ngày</option>
             </select>
             <AlertTriangle className="w-4 h-4 text-[#f0ad4e]" />
             <span className="text-[12.5px] text-[#707070]">Ưu tiên xuất bán theo thứ tự FEFO (lô hết hạn trước xuất trước).</span>
@@ -567,13 +574,17 @@ export default function InventoryPage() {
                     </td>
                     <td className="text-right font-bold">{b.quantity} {b.base_unit}</td>
                     <td className="text-center">
-                      <button
-                        type="button"
-                        onClick={() => { setDisposeTarget(b); setDisposeQty(b.quantity); setDisposeReason('Hàng hết hạn sử dụng'); }}
-                        className="suno-btn suno-btn-danger suno-btn-sm"
-                      >
-                        Xuất hủy
-                      </button>
+                      {b.quantity > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => { setDisposeTarget(b); setDisposeQty(b.quantity); setDisposeReason('Hàng hết hạn sử dụng'); }}
+                          className="suno-btn suno-btn-danger suno-btn-sm"
+                        >
+                          Xuất hủy
+                        </button>
+                      ) : (
+                        <span className="text-[#999]">—</span>
+                      )}
                     </td>
                   </tr>
                 ))}
